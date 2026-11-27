@@ -1,39 +1,102 @@
 # Music Quest
 
-A calm, step-by-step music learning web app for a 9-year-old: note reading, rhythm, ear training,
-keyboard, recorder belts, and a local-only "My Piano Lessons" practice track.
+A calm, step-by-step music learning web app for a 9-year-old who takes piano lessons and plays the recorder.
+Version 2 ("Clear & Graded") has one simple Home: **Continue** plus three doors.
+
+- **Learn: Read & Count** — short units in the order and words of the Faber Piano Adventures method (staff, clefs,
+  grand staff, Guide notes, intervals, ledger lines, sharps/flats/naturals, half and whole steps, the major scale pattern,
+  key signatures, his scales, dynamics, staccato/legato, ties and slurs, tempo words, fingering and thumb crossings,
+  octaves, I–IV–V7) and a **Count** lane (steady beat, note and rest values, 3/4, 2/4, eighths, dotted quarter, eighth rests,
+  ties). Each unit: quick check → Learn (short, visual, with sound) → Try with me → **Check** (5 clear questions, 4 to pass,
+  one "why" question; a miss shows the reason) → memory checks after 1, 3 and 7 days → Mastered → a grown-up confirms (PIN).
+  The Count lane uses one big tap pad (Space, a tap, or a clap into the mic): see the measure → hear it → count aloud with the
+  beat lit up ("1 + 2 +") → tap → early / on time / late under each note → "Which rhythm did you hear?".
+- **Play Songs (graded)** — clean sheet music engraved by the app (grand staff, beams, ties, finger numbers). Listen once,
+  a count-in, then he plays his real piano or recorder. A USB piano (Web MIDI, Chrome) is graded precisely, hands together;
+  otherwise the microphone hears one line (YIN pitch + onsets; for hands-together songs it grades the melody). Feedback is
+  specific and kind (at most 3 points, e.g. "Measure 3: you played E — it's F (a step up)", "You rushed the rest in measure 5:
+  count 3-4 before playing", "Steady beat 88% — great!"), with a colored replay strip and 1–3 stars. Steps: right hand slow →
+  left hand slow → hands together slow → full tempo; Wait mode; loop a measure (3 clean in a row). A Piano/Recorder toggle shows
+  the recorder songs; the recorder belt tests are graded recorder songs. Songs are public-domain melodies in original
+  late-elementary arrangements (see `src/38-songs2.js`). Pieces from his lesson books are never shown as notes: they get the
+  **Practice Coach** (teacher's notes as a checklist, tempo slider + click with the count, a timer, record and listen locally,
+  "I played it 3 times cleanly").
+- **My Lessons** — this week from the lesson code: pieces, goals, countdowns to the next lesson and the party, the teacher's tips
+  ("<first name>'s tip: …"), and **Today's Practice Plan**: 5 short steps (about 15–20 minutes), each with a timer, a click,
+  a done check and a self-rating.
+- Every version 1 activity still works under Grown-ups → **Extras** ("Classic activities").
+
+Rewards use the shared `family-wallet.js` (1.2, "no farming"): a Learn unit pays once when it is passed (then it is graduated and
+locked; a grown-up can unlock review, which pays nothing), each due memory check pays once, song stars pay only when his best
+improves, a finished practice plan pays once a day, and practice minutes earn time shards by the family rule.
 
 - Static site, no server, no tracking. Works from GitHub Pages, from a local folder (file://), and offline (service worker on http/https).
-- Progress, lesson data and recordings stay in the browser on that device.
-- Shared family rewards come from `family-wallet.js` (the same file in every family app).
-- Input: on-screen piano, Mac keyboard (A W S E D F T G Y H U J K, Z/X = octave), Web MIDI pianos (Chrome), optional microphone pitch check.
-- Songs are public-domain folk/classical melodies and original tunes. No game melodies are included.
-
-Fan art inspired by The Legend of Zelda: Ocarina of Time. Not affiliated with or endorsed by Nintendo.
-A switchable original look ("Starlit Grove") uses no game names.
+- Progress, lesson data and recordings stay in the browser (and, if connected, in the family's own Family Sync).
+- No game melodies are included. Fan art inspired by The Legend of Zelda: Ocarina of Time. Not affiliated with or endorsed by Nintendo.
+  A switchable original look ("Starlit Grove") uses no game names.
 
 ## Parent corner
-Gear > Grown-ups (PIN). Paste a lesson code (`MQ1:` + base64 JSON, schema `music-quest/lessons@1`) to load the
-current pieces; the app builds a daily practice quest for each piece.
+Gear > Grown-ups (PIN). Tabs: My Lessons data, Learn units (confirm mastered units, unlock review), Rewards, Family sync,
+Progress & privacy, Extras (classic activities).
+
+### Lesson code (schema `music-quest/lessons@2`, backward compatible with `@1`)
+Paste `MQ1:` + base64 of a JSON object, or the JSON itself. Everything below the pieces is optional; unknown fields are ignored.
+Invented example:
+
+```json
+{
+  "schema": "music-quest/lessons@2",
+  "teacher": "Quill",
+  "method": "Piano Adventures 3B",
+  "lessonDay": "Saturday", "lessonTime": "10:15",
+  "nextLessons": ["2031-03-01", "2031-03-08"],
+  "partyPiece": { "title": "Carol of the Bells", "date": "2031-03-09", "name": "Spring party" },
+  "teacherNotes": "Count every rest out loud.",
+  "weeklyGoals": ["Crisp staccato", "Count the rests"],
+  "technique": [{ "name": "D major scale", "type": "scale", "key": "D major", "targetTempo": 66, "notes": "Thumb under after finger 3." }],
+  "pieces": [
+    { "id": "z1", "title": "Moonlit Canoe", "key": "F major", "timeSignature": "3/4", "targetTempo": 92, "status": "learning",
+      "pieceNotes": ["Lift at the commas.", "Left hand soft."], "spots": [[5, 8]] },
+    { "id": "z3", "title": "Carol of the Bells", "key": "G minor", "timeSignature": "3/4", "status": "learning", "songId": "carol_bells" }
+  ]
+}
+```
+
+| field | v | meaning |
+|---|---|---|
+| `teacher` | 2 | first name only; shown as "<name>'s tip". Never stored in the app's code. |
+| `method` | 2 | e.g. "Piano Adventures 3B" (shown on My Lessons) |
+| `nextLessons` | 2 | lesson dates (YYYY-MM-DD); the first one today or later drives the countdown (else `lessonDay`) |
+| `partyPiece` | 2 | a title or piece id (string), or `{title, pieceId, songId, date, name}`; shown first in Play Songs and as plan step 5 |
+| `pieces[].pieceNotes` | 2 | the teacher's notes for that piece (≤8 short strings): tips and the Practice Coach checklist |
+| `pieces[].spots` | 2 | tricky measures `[[from, to], …]` (same as `focusChunks`) |
+| `pieces[].songId` | 2 | a song in the app's library (graded play); otherwise the Practice Coach is used |
+| everything else | 1 | as in version 1: `lessonDay`, `lessonTime`, `teacherNotes`, `weeklyGoals`, `recital`, `technique[]`, `pieces[]` (`title`, `key`, `timeSignature`, `targetTempo`, `startTempo`, `measures`, `chunks`, `focusChunks`, `hands`, `skills`, `status`, `dueDate`, `memorize`, `teacherNotes`) |
 
 ## Family Sync (optional)
 `family-sync.js` (shared, unchanged in every family app) lets a grown-up set things up once in the Family Hub on their own
-laptop: lesson data (`musicQuest.myLessons.v1`), the family PIN, rewards and the look. His laptop connects once (the family
-link, or the 6-character code in Parent corner > Family sync) and then sends his progress (`musicQuest.v1`) and a small
-weekly summary. Recordings never leave the laptop. Not connected = no network calls and no sync keys, exactly as before.
+laptop: lesson data (`musicQuest.myLessons.v1`), the family PIN, rewards and the look. His laptops connect once (the family
+link, or the 6-character code in Parent corner > Family sync) and then share his progress (`musicQuest.v1`) and a small
+weekly summary. When newer progress arrives from another laptop, the app reloads at a calm moment and never saves its cached
+copy over it. Recordings never leave the laptop. Not connected = no network calls and no sync keys.
 The progress key is kept small (recent 60 days in detail, older days as monthly totals, older songs in a local archive).
 
 ## Develop
-`node tools/build.mjs` builds `dist/` and a single-file `preview/index.html`. Tests live in `tests/`.
+`node tools/build.mjs` builds `dist/` and a single-file `preview/index.html` (one nonce-able boot script; the rest loads as
+`blob:` scripts, no eval). Tests live in `tests/`.
 
 ## Tests (headless Chromium via playwright-core + @sparticuz/chromium)
-- `node tests/unit.mjs` — YIN pitch detection on synthesized tones (±cents), rhythm tap scoring, lesson code → practice quest.
-- `node tests/e2e.mjs both` — full walk of the path at 1440×900 and 390×844, checking the calm-screen rules on every kid screen
-  (≤4 controls besides back/gear, text ≥20 px, targets ≥48 px, ≤2 short sentences, no broken images) and the wallet hooks.
-- `node tests/rhythm.mjs` (simulated taps at known offsets), `tests/drills.mjs` (note-reading answers match the drawing),
-  `tests/midi.mjs` (Web MIDI mock), `tests/mic.mjs` (fake microphone capture), `tests/wallet.mjs` (+ `vendor/family-wallet.test.cjs`),
-  `tests/sw.mjs` (service worker, offline, update, /music-quest/ subpath), `tests/grove.mjs` (Starlit Grove has no game names),
-  `tests/preview.mjs` (single-file preview in a sandboxed iframe), `tests/scrub.mjs` (packaging scrub), `tests/smoke.mjs` (file://),
-  `tests/reload.mjs` (saved progress reloads), `tests/size.mjs` (six months of daily use stays under 200 KB),
-  `tests/sync.mjs` (Family Sync with the real backend code on a local mock: grown-up + kid + never-connected profiles),
-  `vendor/family-sync/tests/unit.mjs` (the shared module's own tests).
+- `node tests/v2.mjs both` — v2 at 1440×900 and 390×844: Home (Continue + 3 doors), a full Learn unit with its Check (pays once,
+  then locked; a repeat pays 0), the rhythm lane (early/late per note), a graded song through a Web MIDI mock with a wrong note
+  and a late note (feedback names the measure and the note), My Lessons + the 5-step plan, pieces, Practice Coach, Extras; the
+  calm-screen rules on every kid screen (≤4 controls besides back/gear, text ≥20 px, targets ≥48 px, ≤2 short sentences).
+- `node tests/v2mic.mjs` — microphone grading with synthetic piano audio (wrong note + late note) and a recorder song.
+- `node tests/migrate.mjs` — v1.1 progress → v2 (nothing written at load; belts, songs, minutes kept; classic screens open).
+- `node tests/unit.mjs` — YIN pitch on synthesized tones (±cents), rhythm tap scoring, lesson code → practice quest.
+- `node tests/e2e.mjs both` — the classic path walk (Extras) with the calm-screen rules.
+- `tests/rhythm.mjs`, `tests/drills.mjs`, `tests/midi.mjs`, `tests/mic.mjs`, `tests/wallet.mjs` (wallet 1.2 rules + the module's
+  own tests), `tests/sw.mjs` (service worker, offline, update, /music-quest/ subpath), `tests/grove.mjs` (Starlit Grove has no game
+  names), `tests/preview.mjs` (preview in a sandboxed iframe under a strict CSP), `tests/scrub.mjs` (packaging scrub),
+  `tests/smoke.mjs` (file://), `tests/reload.mjs`, `tests/size.mjs` (six months of daily use incl. v2 data stays under 200 KB),
+  `tests/sync.mjs` (Family Sync on a local mock of the real backend: grown-up + two kid laptops + never-connected; a Learn unit
+  pays once across two laptops), `vendor/family-sync/tests/unit.mjs` and `wallet12.mjs` (the shared modules' own tests).
