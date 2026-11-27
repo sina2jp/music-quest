@@ -241,3 +241,17 @@ body{font-family:'Nunito',system-ui,-apple-system,'Segoe UI',sans-serif,'Noto Mu
  .piano-keys{height:160px}
  .card.lesson{padding:12px 10px}
 }
+
+/* family sync */
+.sync-banner{display:flex;justify-content:center;position:relative;z-index:5}
+.sync-banner:empty{display:none}
+.sync-banner .fs-practice,.practicebox .fs-practice{font:700 18px/1.3 'Nunito',sans-serif!important;padding:6px 14px!important;margin:6px auto 0}
+.parenthead{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.parenthead .title{margin-right:auto}
+.syncstatus .fs-status{font:700 18px/1.2 'Nunito',sans-serif!important}
+.syncpaused{font:700 18px/1.2 'Nunito',sans-serif;color:#b3261e}
+.hubline{font-size:20px;font-weight:800;color:#2e6fb5}
+.lookline{font-size:22px;color:#3e2716}
+.syncbox .fs-connect{font-size:18px!important;background:#fff;max-width:520px!important;width:100%;box-sizing:border-box}
+.syncbox .fs-connect input{min-height:52px;min-width:0;width:100%;box-sizing:border-box}
+.syncbox .fs-connect button{min-height:52px;flex:0 0 auto}

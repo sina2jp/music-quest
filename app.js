@@ -4,7 +4,7 @@
   'use strict';
   var G = window;
   var MQ = (G.MQ = G.MQ || {});
-  MQ.version = '202611270850';
+  MQ.version = '202611270900';
   MQ.app = 'music';
   MQ.speed = 1; // tests raise this to run rhythm items faster
 
@@ -95,7 +95,7 @@
       srs: {}, notes: {},
       recorder: { belts: {}, lessons: {} },
       songs: [],
-      practice: { days: {}, pieces: {}, signoffs: {}, minutes: {} },
+      practice: { days: {}, pieces: {}, signoffs: {}, secs: {}, months: {} },
       secrets: { found: {} },
       stats: { lessons: 0, bosses: 0, correct: 0, comebacks: 0, practiceDays: 0, tapsPerfect: 0, recordings: 0, notesPlayed: 0 },
       seen: {},
@@ -112,7 +112,7 @@
     return p;
   };
   MQ.P = null; // the progress object
-  MQ.save = function () { if (MQ.P) MQ.store.set(KEY, MQ.P); MQ.emit('saved'); };
+  MQ.save = function () { if (MQ.P && !MQ.staleProgress) MQ.store.set(KEY, MQ.P); MQ.emit('saved'); };
   MQ.resetProgress = function () { MQ.P = fresh(); MQ.save(); };
   MQ.progressKey = KEY;
 
@@ -1298,6 +1298,7 @@
     el.appendChild(counter.holder);
     try { counter.api.update(); } catch (e) {}
   };
+  W.updateCounter = function () { if (counter && counter.api) try { counter.api.update(); } catch (e) {} };
   W.mountWallet = function (el) {
     var f = FW(); if (!f) return;
     return f.mountWallet(el, { app: APP, skin: W.skin(), imageFor: W.imageFor, pinCheck: W.pinCheck, renderSecrets: W.renderSecrets, onOpenMarket: function () { MQ.go('market'); } });
@@ -2224,7 +2225,7 @@
   L.normalize = function (raw) {
     if (!raw || typeof raw !== 'object') throw new Error('Lesson data must be a JSON object.');
     var w = [];
-    var out = { schema: 'music-quest/lessons@1', updated: isDate(raw.updated) ? raw.updated : null };
+    var out = { schema: 'music-quest/lessons@1', normalized: 1, updated: isDate(raw.updated) ? raw.updated : null };
     var ld = raw.lessonDay;
     if (typeof ld === 'number' && ld >= 0 && ld <= 6) out.lessonDay = ld;
     else if (typeof ld === 'string' && DAYS.indexOf(ld.trim().toLowerCase()) >= 0) out.lessonDay = DAYS.indexOf(ld.trim().toLowerCase());
@@ -2254,7 +2255,7 @@
       var target = num(p.targetTempo, 30, 240, 96);
       var measures = num(p.measures, 1, 400, null);
       var chunks = Array.isArray(p.chunks) ? p.chunks.filter(function (c) { return Array.isArray(c) && c.length === 2 && +c[0] >= 1 && +c[1] >= +c[0]; }).map(function (c) { return [+c[0], +c[1]]; }).slice(0, 30) : [];
-      var unknown = !measures && !chunks.length;
+      var unknown = p.measuresUnknown === true || (!measures && !chunks.length);
       if (!chunks.length) { var M = measures || 16; for (var s = 1; s <= M; s += 4) chunks.push([s, Math.min(M, s + 3)]); }
       var focus = Array.isArray(p.focusChunks) ? p.focusChunks.filter(function (c) { return Array.isArray(c) && c.length === 2; }).map(function (c) { return [+c[0], +c[1]]; }).slice(0, 6) : [];
       var skills = (Array.isArray(p.skills) ? p.skills : []).map(function (s) { return String(s).toLowerCase().trim(); }).filter(function (s, k, a) { return L.SKILLS.indexOf(s) >= 0 && a.indexOf(s) === k; });
@@ -2286,10 +2287,32 @@
       ],
     };
   };
-  L.load = function () { var d = MQ && MQ.store.get(KEY, null); return d && d.pieces ? d : null; };
+  // The lesson data may be written by this app (normalized JSON) or by the Family Hub (the parent's decoded lesson
+  // code, or the MQ1 code itself). Read any of them; normalize on read (pure, cached by the raw text).
+  var loadCache = { raw: undefined, data: null };
+  L.parseStored = function (raw) {
+    if (raw == null || raw === '') return null;
+    var v = raw, t = String(raw).trim();
+    if (t[0] === '{' || t[0] === '"') v = JSON.parse(t);
+    if (typeof v === 'string') v = L.decode(v);
+    if (!v || typeof v !== 'object' || !Array.isArray(v.pieces)) return null;
+    if (v.normalized === 1) return v;
+    var d = L.normalize(v).data;
+    if (v.importedAt) d.importedAt = v.importedAt;
+    return d;
+  };
+  L.load = function () {
+    if (!MQ) return null;
+    var raw = MQ.store.raw(KEY);
+    if (raw === loadCache.raw) return loadCache.data;
+    var d = null;
+    try { d = L.parseStored(raw); } catch (e) { d = null; }
+    loadCache = { raw: raw, data: d };
+    return d;
+  };
   L.data = function () { return L.load() || L.SAMPLE(); };
   L.isSample = function () { return !L.load(); };
-  L.save = function (data) { MQ.store.set(KEY, data); };
+  L.save = function (data) { if (MQ.sync) return MQ.sync.writeLessons(data); MQ.store.set(KEY, data); return true; };
   L.importCode = function (code, mode) {
     var res = L.normalize(L.decode(code));
     var cur = L.load();
@@ -2300,10 +2323,10 @@
       res.data = merged;
     }
     res.data.importedAt = new Date().toISOString();
-    L.save(res.data);
+    if (L.save(res.data) === false) throw new Error(MQ.sync ? MQ.sync.HUB_LINE : 'Could not save.');
     return res;
   };
-  L.clear = function () { MQ.store.remove(KEY); };
+  L.clear = function () { if (MQ.sync) return MQ.sync.writeLessons(null); MQ.store.remove(KEY); return true; };
 
   // ---------- countdowns ----------
   /** days until the next lesson day (0 = today) */
@@ -2470,7 +2493,7 @@
     A.unlock();
     MQ.wallet.practiceTimer(true);
     (STEP[s.type] || STEP.finish)(host, s, piece, st, next, cleanups, q, data);
-    return { el: el, title: 'Practice quest', bg: 'music_room', music: null, learning: true, cleanup: function () { clearInterval(tick); cleanups.forEach(function (f) { try { f(); } catch (e) {} }); MQ.wallet.practiceTimer(false); } };
+    return { el: el, title: 'Practice quest', bg: 'music_room', music: null, learning: true, practice: true, cleanup: function () { clearInterval(tick); cleanups.forEach(function (f) { try { f(); } catch (e) {} }); MQ.wallet.practiceTimer(false); } };
   };
   function dots(n, at) { return h('div.dots', new Array(n).fill(0).map(function (_, i) { return h('span.dot' + (i < at ? '.done' : i === at ? '.now' : '')); })); }
   function listenBtn(fn, label) { return h('button.btn', { onclick: function () { MQ.audio.sfx('tap'); fn(); } }, label || '🔊 Listen'); }
@@ -2604,6 +2627,7 @@
     if (!day.pieces) day.pieces = [];
     var firstToday = day.pieces.indexOf(piece.id) < 0;
     if (firstToday) day.pieces.push(piece.id);
+    if (MQ.keepSmall) MQ.keepSmall();
     MQ.save();
     MQ.wallet.markPracticeDay();
     if (firstToday) MQ.wallet.finish('Practice quest: ' + piece.title);
@@ -2619,7 +2643,7 @@
       MQ.say('saria', piece.title + ' is getting stronger every day.'),
       p.rewarded ? h('div.reward', [h('span.rw', '+2 ♪ Song shards'), h('span.rw', '+10 rupees')]) : h('p.say', 'Extra practice makes it shine.'),
       h('div.actions', [
-        signed ? null : h('button.btn', { onclick: function () { MQ.parent.askPin('A grown-up heard it today?').then(function (ok) { if (!ok) return; MQ.P.practice.signoffs[MQ.today()] = piece.id; var n = Object.keys(MQ.P.practice.signoffs).length; MQ.save(); MQ.wallet.bonus(2, 'Grown-up heard it today', 'signoff'); if (n >= 3) MQ.wallet.secret('signoff3'); MQ.toast('+2 Song shards from a happy grown-up!'); MQ.refresh(); }); } }, '👏 Grown-up heard it'),
+        signed ? null : h('button.btn', { onclick: function () { MQ.parent.askPin('A grown-up heard it today?').then(function (ok) { if (!ok) return; MQ.P.practice.signoffs[MQ.today()] = piece.id; var mo = MQ.P.practice.months || {}; var n = Object.keys(MQ.P.practice.signoffs).length + Object.keys(mo).reduce(function (a, k) { return a + ((mo[k] && mo[k].signoffs) || 0); }, 0); MQ.save(); MQ.wallet.bonus(2, 'Grown-up heard it today', 'signoff'); if (n >= 3) MQ.wallet.secret('signoff3'); MQ.toast('+2 Song shards from a happy grown-up!'); MQ.refresh(); }); } }, '👏 Grown-up heard it'),
         h('button.btn.primary.big', { onclick: function () { MQ.home(); } }, '🏠 Home'),
       ]),
     ]);
@@ -2723,7 +2747,7 @@
         next();
       });
     }, 0);
-    return { el: el, title: 'Recorder Belts', bg: 'lost_woods', music: null, learning: true, cleanup: function () { alive = false; } };
+    return { el: el, title: 'Recorder Belts', bg: 'lost_woods', music: null, learning: true, practice: true, cleanup: function () { alive = false; } };
   };
   MQ.screens.recBelt = function (p) {
     var i = p.i, b = R.BELTS[i], first = !R.earned(b.id);
@@ -2858,12 +2882,12 @@
       piano.el,
       h('div.actions', [h('button.btn', { 'aria-label': 'Slower', onclick: function () { setBpm(-4); } }, '🐢'), metBtn, h('button.btn', { 'aria-label': 'Faster', onclick: function () { setBpm(4); } }, '🐇'), h('button.btn.primary', { onclick: function () { MQ.go('songs'); } }, '🎵 My songs')]),
     ]);
-    return { el: el, title: 'Free practice', bg: 'music_room', music: null, learning: true, cleanup: function () { off(); piano.destroy(); if (met) met.stop(); } };
+    return { el: el, title: 'Free practice', bg: 'music_room', music: null, learning: true, practice: true, cleanup: function () { off(); piano.destroy(); if (met) met.stop(); } };
   };
 
   // ---------- My songs ----------
   function library() {
-    var mine = (MQ.P.songs || []).map(function (s) { return { id: s.id, title: s.title, rh: s.s, ts: '4/4', bpm: 96, mine: true }; });
+    var mine = (MQ.archivedSongs ? MQ.archivedSongs() : []).concat(MQ.P.songs || []).map(function (s) { return { id: s.id, title: s.title, rh: s.s, ts: '4/4', bpm: 96, mine: true }; }).reverse();
     return [{ id: '__new', title: 'Write a new song', compose: true }, { id: '__uke', title: 'Ukulele chords', trail: 'ukulele' }, { id: '__oca', title: 'Ocarina (12-hole)', trail: 'ocarina' }].concat(mine, T.SONGS);
   }
   MQ.screens.songs = function (p) {
@@ -2888,7 +2912,7 @@
     var ev = T.events(T.parse(s.rh)); var ms = ev.filter(function (e) { return e.m != null; }).map(function (e) { return e.m; });
     var item = { kind: 'play', say: 'Play ' + s.title + '. Follow the glow.', hint: 'The glowing key is next.', target: ms, ordered: true, range: [Math.min.apply(null, ms) - 2, Math.max.apply(null, ms) + 3], guideAll: true, play: function (slow) { return A.seq(ev, { bpm: (s.bpm || 96) * (slow ? 0.7 : 1) }).done; } };
     setTimeout(function () { MQ.runItem(host, item, { mentor: 'saria', lessonId: 'song-' + s.id }).then(function () { host.innerHTML = ''; host.appendChild(MQ.say('saria', 'Beautiful! You played ' + s.title + '.')); host.appendChild(h('div.actions', [h('button.btn.primary.big', { onclick: function () { MQ.back(); } }, 'Done ✓')])); }); }, 0);
-    return { el: el, title: 'My songs', bg: 'music_room', music: null, learning: true };
+    return { el: el, title: 'My songs', bg: 'music_room', music: null, learning: true, practice: true };
   };
 
   // ---------- composer (4 bars of 4/4) ----------
@@ -2908,7 +2932,7 @@
       h('button.btn', { onclick: function () { if (notes.length) A.seq(T.events(T.parse(str())), { bpm: 100 }); } }, '🔊 Play'),
       h('button.btn.primary', { onclick: function () {
         if (beats() < 4) { MQ.toast('Write at least one bar.'); return; }
-        var n = (MQ.P.songs || []).length + 1;
+        var n = (MQ.P.songs || []).length + (MQ.archivedSongs ? MQ.archivedSongs().length : 0) + 1;
         MQ.P.songs.push({ id: MQ.uid('song'), title: 'My song ' + n, s: str(), at: new Date().toISOString() }); MQ.save();
         MQ.wallet.secret('composer'); MQ.audio.sfx('item');
         if (p.lessonId) { MQ.go('lessonDone', { id: p.lessonId, right: 1, total: 1, first: 1 }, { replace: true }); return; }
@@ -2931,7 +2955,8 @@
   /** PIN pad: first use sets the PIN. Resolves true when the right PIN is entered. */
   PA.askPin = function (title) {
     return new Promise(function (resolve) {
-      var setting = !S().pin, first = null, val = '';
+      var family = !!(MQ.sync && MQ.sync.pinIsSet());
+      var setting = !family && !S().pin, first = null, val = '';
       var disp = h('div.pindisp', '○○○○');
       var msg = h('p.say', setting ? 'Grown-up: choose a 4-digit PIN.' : (title || 'Grown-ups only: enter the PIN.'));
       var pad = h('div.pinpad');
@@ -2946,6 +2971,11 @@
             if (!first) { first = val; val = ''; msg.textContent = 'Type it once more.'; draw(); return; }
             if (first === val) { S().pin = hashPin(val); MQ.save(); m.close(); resolve(true); return; }
             first = null; val = ''; msg.textContent = 'Those did not match. Choose a PIN.'; draw(); return;
+          }
+          if (family) {
+            msg.textContent = 'Checking…';
+            MQ.sync.checkPin(val).then(function (ok) { if (ok) { m.close(); resolve(true); } else { val = ''; msg.textContent = 'Not quite. Try again.'; draw(); } }, function () { val = ''; msg.textContent = 'Not quite. Try again.'; draw(); });
+            return;
           }
           if (hashPin(val) === S().pin) { m.close(); resolve(true); } else { val = ''; msg.textContent = 'Not quite. Try again.'; draw(); }
         }, 120);
@@ -2963,6 +2993,7 @@
   // ---------- kid settings (≤4 controls each) ----------
   MQ.screens.settings = function () {
     var el = h('div.card.center', [h('h1.title', 'Settings'), h('div.menu', [
+      (MQ.sync && MQ.sync.look()) ? h('p.say.lookline', (S().look === 'grove' ? '✨ Look: Starlit Grove' : '🌲 Look: Hyrule') + ', set in the Family Hub.') :
       h('button.btn.big', { onclick: function () { S().look = S().look === 'grove' ? 'hyrule' : 'grove'; MQ.save(); MQ.applyLook(); MQ.refresh(); } }, S().look === 'grove' ? '✨ Look: Starlit Grove' : '🌲 Look: Hyrule'),
       h('button.btn.big', { onclick: function () { MQ.go('settingsSound'); } }, '🔊 Sound and notes'),
       h('button.btn.big', { onclick: function () { MQ.go('settingsInst'); } }, '🎹 Piano, mic and recorder'),
@@ -2999,18 +3030,39 @@
   // ---------- Parent corner (grown-up screen; not a kid screen) ----------
   MQ.screens.parent = function (p) {
     var tab = p.tab || 'lessons';
-    var tabs = h('div.tabs', [['lessons', 'My Lessons data'], ['rewards', 'Rewards'], ['data', 'Progress & privacy']].map(function (t) { return h('button.tab' + (tab === t[0] ? '.on' : ''), { onclick: function () { MQ.go('parent', { tab: t[0] }, { replace: true }); } }, t[1]); }));
+    var tabs = h('div.tabs', [['lessons', 'My Lessons data'], ['rewards', 'Rewards'], ['sync', 'Family sync'], ['data', 'Progress & privacy']].map(function (t) { return h('button.tab' + (tab === t[0] ? '.on' : ''), { onclick: function () { MQ.go('parent', { tab: t[0] }, { replace: true }); } }, t[1]); }));
     var body = h('div.parentbody');
-    var el = h('div.card.parent', [h('h1.title', 'Parent corner'), tabs, body]);
-    var cleanup = null;
-    if (tab === 'lessons') lessonsTab(body);
-    else if (tab === 'rewards') { var mount = h('div'); body.appendChild(mount); var r = MQ.wallet.mountParent(mount); if (!r) body.appendChild(h('p', 'The family rewards module is not loaded.')); cleanup = function () { if (r && r.destroy) r.destroy(); }; }
+    var head = h('div.parenthead', [h('h1.title', 'Parent corner')]);
+    var el = h('div.card.parent', [head, tabs, body]);
+    var mounts = [];
+    if (MQ.sync) { mounts.push(MQ.sync.mountStatus(head)); var pb = h('div.practicebox'); head.appendChild(pb); mounts.push(MQ.sync.mountPracticeBanner(pb)); }
+    var kid = !!(MQ.sync && MQ.sync.isKid());
+    if (tab === 'lessons') lessonsTab(body, kid);
+    else if (tab === 'rewards') {
+      if (kid) body.appendChild(h('p.hubline', MQ.sync.HUB_LINE + ' Approving a ticket with the PIN still works here.'));
+      else { var mount = h('div'); body.appendChild(mount); var r = MQ.wallet.mountParent(mount); if (!r) body.appendChild(h('p', 'The family rewards module is not loaded.')); mounts.push(r); }
+    }
+    else if (tab === 'sync') syncTab(body, mounts);
     else dataTab(body);
-    return { el: el, title: 'Parent corner', bg: 'kakariko', music: null, parent: true, cleanup: cleanup };
+    return { el: el, title: 'Parent corner', bg: 'kakariko', music: null, parent: true, cleanup: function () { mounts.forEach(function (m) { try { if (m && m.destroy) m.destroy(); } catch (e) {} }); } };
   };
-  function lessonsTab(body) {
+  function syncTab(body, mounts) {
+    var S2 = MQ.sync;
+    if (!S2 || !S2.FS()) { body.appendChild(h('p', 'Family sync is not available in this copy.')); return; }
+    body.appendChild(h('p', S2.connected() ? (S2.isKid() ? 'This laptop shares his Music Quest progress with the family. Lesson data, the PIN, rewards and the look come from the Family Hub.' : 'This is a grown-up device. Music Quest here is a practice copy: his progress is not changed from this laptop.') : 'Optional: connect this laptop to the Family Hub so lesson data, the PIN and rewards are set once on the grown-up\'s laptop. Nothing is shared until you connect.'));
+    var box = h('div.syncbox'); body.appendChild(box);
+    mounts.push(S2.mountConnect(box));
+    body.appendChild(h('p.small', 'Recordings never leave this laptop. When not connected, Music Quest makes no network calls.'));
+  }
+  function lessonsTab(body, kid) {
     var cur = L.load();
-    body.appendChild(h('p', cur ? 'Lesson data loaded (' + cur.pieces.length + ' pieces' + (cur.importedAt ? ', imported ' + cur.importedAt.slice(0, 10) : '') + '). It stays on this device only.' : 'No lesson data yet: the app shows generic sample pieces. Paste the lesson code you received, then Import.'));
+    if (kid) {
+      body.appendChild(h('p.hubline', MQ.sync.HUB_LINE));
+      body.appendChild(h('p', cur ? 'Lesson data from the Family Hub: ' + cur.pieces.length + ' pieces.' : 'No lesson data from the Family Hub yet: the app shows generic sample pieces.'));
+      piecesList(body);
+      return;
+    }
+    body.appendChild(h('p', cur ? 'Lesson data loaded (' + cur.pieces.length + ' pieces' + (cur.importedAt ? ', imported ' + cur.importedAt.slice(0, 10) : '') + '). ' + (MQ.sync && MQ.sync.isGrownup() ? 'It goes to your Family Hub, so his laptop gets it too.' : 'It stays on this device only.') : 'No lesson data yet: the app shows generic sample pieces. Paste the lesson code you received, then Import.'));
     var ta = h('textarea.code', { rows: 5, placeholder: 'Paste the lesson code (starts with MQ1:) or JSON', spellcheck: 'false' });
     var out = h('div.importout');
     body.appendChild(ta);
@@ -3031,18 +3083,22 @@
         MQ.lastImport = res;
       } catch (e) { out.innerHTML = ''; out.appendChild(h('p.warn', '⚠ ' + e.message)); }
     }
+    piecesList(body);
+    body.appendChild(h('div.row', [h('button.btn', { onclick: function () { MQ.go('lessonEditor', {}); } }, '✏️ Edit lessons by hand')]));
+    body.appendChild(h('p.small', 'Format: music-quest/lessons@1 (pieces[].title required). Lesson codes are never sent anywhere' + (MQ.sync && MQ.sync.isGrownup() ? ' except to your own Family Hub.' : '.')));
+  }
+  function piecesList(body) {
     var d = L.data();
     var list = h('div.plist', [h('h3', L.isSample() ? 'Sample pieces (generic)' : 'Pieces')].concat(d.pieces.map(function (pc) {
       var q = L.buildQuest(pc, d, { state: MQ.pstate(pc.id) });
       return h('div.pitem', [h('b', pc.title), h('span', ' · ' + T.key(pc.key).label + ' · ' + pc.timeSignature + ' · ♩=' + pc.targetTempo + ' · ' + pc.status + (pc.memorize ? ' · memorize' : '')), h('div.small', 'Today: ' + q.steps.map(function (s) { return s.title; }).join(' → ') + (q.steps[1] && q.steps[1].data.skill ? ' (drill: ' + q.steps[1].data.skill + ')' : ''))]);
     })));
     body.appendChild(list);
-    body.appendChild(h('div.row', [h('button.btn', { onclick: function () { MQ.go('lessonEditor', {}); } }, '✏️ Edit lessons by hand')]));
     if (d.technique && d.technique.length) body.appendChild(h('div.plist', [h('h3', 'Technique')].concat(d.technique.map(function (t) { return h('div.pitem', t.name + (t.key ? ' · ' + T.key(t.key).label : '') + (t.targetTempo ? ' · ♩=' + t.targetTempo : '') + (t.notes ? ' · ' + t.notes : '')); }))));
-    body.appendChild(h('p.small', 'Format: music-quest/lessons@1 (pieces[].title required). Lesson codes are never sent anywhere.'));
   }
   // ---------- hand editor (grown-up screen) ----------
   MQ.screens.lessonEditor = function (p) {
+    if (MQ.sync && MQ.sync.isKid()) return { el: h('div.card.parent', [h('h1.title', 'Edit lessons'), h('p.hubline', MQ.sync.HUB_LINE)]), title: 'Parent corner', bg: 'kakariko', music: null, parent: true };
     var d = JSON.parse(JSON.stringify(L.load() || { schema: 'music-quest/lessons@1', pieces: [] }));
     var body = h('div.parentbody');
     function field(label, value, onChange, type) { var inp = h('input.code', { type: type || 'text', value: value == null ? '' : String(value) }); inp.addEventListener('change', function () { onChange(inp.value); }); return h('label.efield', [h('span', label), inp]); }
@@ -3060,7 +3116,7 @@
       body.appendChild(field('Key (e.g. G major, A minor, Db major)', pc.key, function (v) { pc.key = v; }));
       body.appendChild(sel('Time signature', pc.timeSignature || '4/4', ['2/4', '3/4', '4/4', '6/8'], function (v) { pc.timeSignature = v; }));
       body.appendChild(field('Target tempo (BPM)', pc.targetTempo, function (v) { pc.targetTempo = +v || null; }, 'number'));
-      body.appendChild(field('Measures', pc.measuresUnknown ? '' : pc.measures, function (v) { pc.measures = +v || null; pc.chunks = null; }, 'number'));
+      body.appendChild(field('Measures', pc.measuresUnknown ? '' : pc.measures, function (v) { pc.measures = +v || null; pc.chunks = null; pc.measuresUnknown = !(+v); }, 'number'));
       body.appendChild(field('Skills (comma list)', (pc.skills || []).join(', '), function (v) { pc.skills = v.split(',').map(function (x) { return x.trim(); }).filter(Boolean); }));
       body.appendChild(field('Teacher notes', pc.teacherNotes, function (v) { pc.teacherNotes = v; }));
       body.appendChild(field('Due date (YYYY-MM-DD)', pc.dueDate, function (v) { pc.dueDate = v || null; }));
@@ -3088,8 +3144,8 @@
       h('div.pitem', MQ.word('skulltulas') + ': ' + MQ.wallet.foundCount() + ' of 18')]));
     body.appendChild(h('div.row', [
       h('button.btn', { onclick: function () { var nn = prompt('New nickname (no real names):', P.nickname || ''); if (nn != null) { P.nickname = nn.slice(0, 16); MQ.save(); MQ.refresh(); } } }, 'Change nickname'),
-      h('button.btn', { onclick: function () { S().pin = null; MQ.save(); PA.askPin().then(function () { MQ.refresh(); }); } }, 'Change PIN'),
-      h('button.btn', { onclick: function () { if (confirm('Erase Music Quest progress on this device? (Shared wallet stays.)')) { var pin = S().pin; MQ.resetProgress(); MQ.P.settings.pin = pin; MQ.save(); MQ.home(); } } }, 'Reset Music Quest progress'),
+      (MQ.sync && MQ.sync.pinIsSet()) ? h('span.hubline', 'The PIN is set in the Family Hub.') : h('button.btn', { onclick: function () { S().pin = null; MQ.save(); PA.askPin().then(function () { MQ.refresh(); }); } }, 'Change PIN'),
+      h('button.btn', { onclick: function () { if (confirm((MQ.sync && MQ.sync.isKid()) ? 'Erase Music Quest progress? This laptop is connected, so his synced Music Quest progress is erased too. (The shared wallet stays.)' : 'Erase Music Quest progress on this device? (Shared wallet stays.)')) { var pin = S().pin; MQ.resetProgress(); MQ.P.settings.pin = pin; MQ.save(); MQ.home(); } } }, 'Reset Music Quest progress'),
     ]));
     body.appendChild(h('p.small', 'Privacy: everything stays in this browser (progress, lesson data, recordings). Nothing is uploaded. The microphone is used only while a mic step is open.'));
     body.appendChild(h('p.small', MQ.CREDIT));
@@ -3311,8 +3367,219 @@
       h('button.btn.primary.big', { onclick: next }, 'I played it ✓'),
     ])]);
     setTimeout(listen, 350);
-    return { el: el, title: tr.title, bg: tr.bg, music: null, learning: true, cleanup: function () { offs.forEach(function (f) { f(); }); if (met) met.stop(); } };
+    return { el: el, title: tr.title, bg: tr.bg, music: null, learning: true, practice: true, cleanup: function () { offs.forEach(function (f) { f(); }); if (met) met.stop(); } };
   };
+})();
+
+/* 17-sync.js */
+/* Music Quest — Family Sync integration (family-sync.js, shared and unchanged) and keeping the progress key small.
+   Not connected: FamilySync does nothing (no network, no writes), and neither does anything here. */
+(function () {
+  'use strict';
+  var MQ = window.MQ, h = MQ.h;
+  var S = (MQ.sync = {});
+  var PROGRESS = 'musicQuest.v1', LESSONS = 'musicQuest.myLessons.v1', ARCHIVE = 'musicQuest.songArchive.v1';
+  S.KEYS = { progress: PROGRESS, lessons: LESSONS, archive: ARCHIVE };
+  function FS() { return window.FamilySync || null; }
+  S.FS = FS;
+  function safe(fn, d) { try { return fn(); } catch (e) { return d; } }
+  S.connected = function () { var f = FS(); return !!(f && safe(function () { return f.isConnected(); }, false)); };
+  S.role = function () { var f = FS(); return f && S.connected() ? safe(function () { return f.role(); }, null) : null; };
+  S.isKid = function () { return S.role() === 'kid'; };
+  S.isGrownup = function () { return S.role() === 'grownup'; };
+  S.pinIsSet = function () { var f = FS(); return !!(f && safe(function () { return f.pinIsSet(); }, false)); };
+  S.checkPin = function (p) { var f = FS(); return f ? f.checkPin(p) : Promise.resolve(false); };
+  S.look = function () { var f = FS(); return f ? safe(function () { return f.look(); }, null) : null; };
+  S.HUB_LINE = 'Set in the Family Hub on the grown-up\'s laptop.';
+  /** first-connect merge: which copy has more of his progress */
+  S.score = function (parsed) {
+    var p = parsed && parsed[PROGRESS]; if (!p || typeof p !== 'object') return 0;
+    var n = function (o) { return o && typeof o === 'object' ? Object.keys(o).length : 0; };
+    var pr = p.practice || {}, months = pr.months || {}, mdays = 0;
+    Object.keys(months).forEach(function (m) { mdays += (months[m] && months[m].days) || 0; });
+    var st = p.stats || {};
+    return n((p.path || {}).lessons) * 10 + (st.bosses || 0) * 20 + n((p.recorder || {}).belts) * 15 + (n(pr.days) + mdays) * 5 + (st.correct || 0) * 0.1 + ((p.songs || []).length) * 2;
+  };
+  S.calm = function () { var c = MQ.current(); return !c || !c.learning; };
+
+  // ---------- boot hooks ----------
+  /** before the first render: the family look (reads localStorage only, never the network) */
+  S.preBoot = function () { var sk = S.look(); if (sk && MQ.P && MQ.P.settings.look !== sk) { MQ.P.settings.look = sk; MQ.save(); } };
+  /** after the first render: start syncing (a no-op when not connected) */
+  S.start = function () {
+    var f = FS(); if (!f) return;
+    try {
+      f.register('music', { settings: [LESSONS], progress: [PROGRESS], localOnly: [ARCHIVE], score: S.score });
+      f.start({ app: 'music', version: MQ.version });
+    } catch (e) { MQ.logError(e); }
+    window.addEventListener('familysync:update', function (e) { S.onUpdate((e && e.detail) || {}); });
+    // his own progress written by another tab (a first connect that downloaded his cloud progress)
+    window.addEventListener('storage', function (e) { if (e && e.key === PROGRESS && S.connected() && e.newValue !== JSON.stringify(MQ.P)) S.stale(); });
+    MQ.on('screen', function () { if (S.role() !== bannerRole) S.mountBanner(); S.onCalm(); S.summary(); });
+    S.mountBanner();
+    S.summary();
+  };
+  S.pending = { reload: false, refresh: false, look: false };
+  S.stale = function () { MQ.staleProgress = true; if (S.calm()) S.reload(); else S.pending.reload = true; };
+  S.reload = function () { try { window.location.reload(); } catch (e) {} };
+  S.onUpdate = function (d) {
+    var keys = d.keys || [];
+    S.lastUpdate = d;
+    // a connect may have downloaded his cloud progress: never save the copy in memory over it; reload when calm
+    if (d.source === 'connect' || keys.indexOf(PROGRESS) >= 0) S.stale();
+    if (keys.indexOf('familyApps.look.v1') >= 0) { var sk = S.look(); if (sk && MQ.P.settings.look !== sk) { MQ.P.settings.look = sk; S.pending.look = true; } }
+    if (keys.indexOf(LESSONS) >= 0 || keys.indexOf('familyApps.pin.v1') >= 0 || keys.indexOf('familyApps.rewards.v1') >= 0 || keys.indexOf('familyApps.sync.v1') >= 0) S.pending.refresh = true;
+    if (keys.indexOf('familyApps.sync.v1') >= 0) S.mountBanner();
+    if (MQ.wallet && MQ.wallet.updateCounter) MQ.wallet.updateCounter();
+    S.onCalm();
+  };
+  /** apply waiting updates only on a calm screen: never interrupt a lesson, quest or boss */
+  S.onCalm = function () {
+    if (!S.calm()) return;
+    if (S.pending.reload) { S.pending.reload = false; S.reload(); return; }
+    if (S.pending.look) { S.pending.look = false; MQ.applyLook(); S.pending.refresh = true; }
+    if (S.pending.refresh) { S.pending.refresh = false; setTimeout(function () { if (S.calm()) MQ.refresh(); else S.pending.refresh = true; }, 0); }
+  };
+
+  // ---------- status dot, practice banner, connect panel ----------
+  var banner = null, bannerRole = null;
+  S.mountBanner = function () {
+    var f = FS(), host = document.getElementById('syncBanner'); if (!f || !host) return;
+    bannerRole = S.role();
+    if (banner) { try { banner.destroy(); } catch (e) {} banner = null; }
+    banner = safe(function () { return f.mountPracticeBanner(host); }, null);
+  };
+  /** the module's "☁ synced" dot, plus "sync paused" when his progress is too big to sync (it stays saved here) */
+  S.mountStatus = function (host) {
+    var f = FS(); if (!f || !host) return { destroy: function () {} };
+    var wrap = h('span.syncstatus');
+    var dotHost = h('span.syncdot');
+    var paused = h('span.syncpaused', { hidden: true, title: 'His Music Quest progress is too big to sync. It is still saved on this laptop.' }, '☁ sync paused');
+    wrap.appendChild(dotHost); wrap.appendChild(paused); host.appendChild(wrap);
+    var dot = safe(function () { return f.mountStatus(dotHost); }, { update: function () {}, destroy: function () {} });
+    function update() {
+      var st = safe(function () { return f.status(); }, {});
+      var big = !!(st.connected && st.tooBig && (st.tooBig.indexOf(PROGRESS) >= 0));
+      paused.hidden = !big; dotHost.hidden = big;
+      wrap.setAttribute('data-state', big ? 'paused' : (st.state || 'off'));
+    }
+    update();
+    var off = safe(function () { return f.onStatus(update); }, function () {});
+    var iv = setInterval(update, 5000);
+    return { update: update, destroy: function () { clearInterval(iv); try { off(); } catch (e) {} try { dot.destroy(); } catch (e) {} wrap.remove(); } };
+  };
+  S.mountConnect = function (host) {
+    var f = FS(); if (!f || !host) return { destroy: function () {} };
+    return safe(function () { return f.mountConnect(host, { onConnected: function () { setTimeout(S.reload, 900); } }); }, { destroy: function () {} });
+  };
+  S.mountPracticeBanner = function (host) { var f = FS(); return f && host ? safe(function () { return f.mountPracticeBanner(host); }, { destroy: function () {} }) : { destroy: function () {} }; };
+  /** lesson data writes: a grown-up device sends them to the family; his connected laptop never writes them */
+  S.writeLessons = function (data) {
+    var f = FS();
+    if (S.isKid()) return false;
+    if (S.isGrownup() && f) return f.setSetting(LESSONS, data == null ? null : JSON.stringify(data));
+    if (data == null) MQ.store.remove(LESSONS); else MQ.store.set(LESSONS, data);
+    return true;
+  };
+
+  // ---------- weekly summary for the grown-up's dashboard ----------
+  var DAYN = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+  S.buildSummary = function (P, now) {
+    now = now || new Date();
+    var ws = new Date(now.getFullYear(), now.getMonth(), now.getDate() - now.getDay());
+    var wsKey = MQ.today(ws), wsMs = ws.getTime();
+    var pr = P.practice || {}, secs = pr.secs || {}, days = pr.days || {};
+    var week = { lessons: 0, practiceMin: 0, piecesPracticed: 0, quests: 0, signoffs: 0, days: {} };
+    Object.keys(P.path.lessons || {}).forEach(function (id) { var r = P.path.lessons[id]; if (r && r.done && !r.tested && r.at && Date.parse(r.at) >= wsMs) week.lessons++; });
+    var pieces = {};
+    for (var i = 0; i < 7; i++) {
+      var d = new Date(ws.getFullYear(), ws.getMonth(), ws.getDate() + i), k = MQ.today(d);
+      var min = Math.round((secs[k] || 0) / 60);
+      week.days[DAYN[i]] = min; week.practiceMin += min;
+      if (days[k]) { week.quests += days[k].quests || 0; (days[k].pieces || []).forEach(function (p) { pieces[p] = 1; }); }
+      if ((pr.signoffs || {})[k]) week.signoffs++;
+    }
+    week.piecesPracticed = Object.keys(pieces).length;
+    var C = MQ.curr, nx = C.next(), belts = MQ.recorder.earnedBelts();
+    var total = {
+      lessons: Object.keys(P.path.lessons || {}).filter(function (id) { return P.path.lessons[id].done; }).length,
+      beltsEarned: belts.length, belt: belts.length ? belts[belts.length - 1].name : 'none yet',
+      pathLevel: nx.level ? nx.level.id : C.LEVELS.length - 1, levelName: nx.level ? nx.level.name : 'Review',
+      bosses: (P.stats && P.stats.bosses) || 0, practiceDays: Object.keys(days).length + Object.keys(pr.months || {}).reduce(function (a, m) { return a + ((pr.months[m] && pr.months[m].days) || 0); }, 0),
+      piecesLearning: 0, piecesReady: 0, songsWritten: (P.songs || []).length,
+    };
+    var data = MQ.lessons.load();
+    if (data) {
+      data.pieces.forEach(function (p) { if (p.status === 'ready') total.piecesReady++; else total.piecesLearning++; });
+      var due = MQ.lessons.duePiece(data, P); if (due) total.focusPiece = String(due.title).slice(0, 60);
+    }
+    return { week: week, total: total, lastActive: Date.now(), weekOf: wsKey };
+  };
+  S.summary = function () {
+    var f = FS(); if (!f || !S.isKid() || !MQ.P) return false;
+    try { var s = S.buildSummary(MQ.P); return f.writeSummary('music', { week: s.week, total: s.total, lastActive: s.lastActive }); } catch (e) { MQ.logError(e); return false; }
+  };
+
+  // ---------- practice minutes (My Piano Lessons and instrument practice) ----------
+  var lastTick = Date.now(), unsaved = 0;
+  setInterval(function () {
+    var t = Date.now(), dt = Math.min(15000, t - lastTick); lastTick = t;
+    var c = MQ.current(); if (!c || !c.practice || !MQ.P) return;
+    if (document.visibilityState === 'hidden') return;
+    var heard = MQ.mic && MQ.mic.on && t - (MQ.mic.lastActive || 0) < 60000;
+    var touched = t - Math.max(MQ.input.lastActivity || 0, S.lastPointer || 0) < 60000;
+    if (!heard && !touched) return;
+    var pr = MQ.P.practice; pr.secs = pr.secs || {};
+    var day = MQ.today(); pr.secs[day] = Math.round((pr.secs[day] || 0) + dt / 1000);
+    unsaved += dt;
+    if (unsaved >= 60000) { unsaved = 0; MQ.save(); }
+  }, 5000);
+  ['pointerdown', 'keydown'].forEach(function (ev) { window.addEventListener(ev, function () { S.lastPointer = Date.now(); }, true); });
+  MQ.on('leave', function (prev) { if (prev && prev.practice && unsaved > 0) { unsaved = 0; MQ.save(); } });
+  S.practiceMinutesToday = function () { return Math.round(((MQ.P.practice.secs || {})[MQ.today()] || 0) / 60); };
+
+  // ---------- keep musicQuest.v1 small (the family server caps a key at 300 KB) ----------
+  S.SIZE = { keepDays: 60, keepSongs: 60, maxPieceStates: 40, maxSrs: 300, target: 200000 };
+  function dayStr(d) { return MQ.today(d); }
+  /** recent days stay detailed; older days become monthly totals. Returns P. */
+  MQ.compact = function (P, now, opts) {
+    now = now || new Date(); opts = opts || {};
+    var keep = opts.keepDays || S.SIZE.keepDays, keepSongs = opts.keepSongs || S.SIZE.keepSongs;
+    var cutoff = dayStr(new Date(now.getFullYear(), now.getMonth(), now.getDate() - keep));
+    var pr = P.practice = P.practice || {};
+    ['days', 'secs', 'signoffs', 'pieces', 'months'].forEach(function (k) { if (!pr[k] || typeof pr[k] !== 'object') pr[k] = {}; });
+    function agg(d) { var m = d.slice(0, 7); return pr.months[m] || (pr.months[m] = { days: 0, quests: 0, min: 0, signoffs: 0 }); }
+    Object.keys(pr.days).forEach(function (d) { if (d < cutoff) { var a = agg(d); a.days++; a.quests += (pr.days[d] && pr.days[d].quests) || 0; delete pr.days[d]; } });
+    Object.keys(pr.secs).forEach(function (d) { if (d < cutoff) { agg(d).min += Math.round((pr.secs[d] || 0) / 60); delete pr.secs[d]; } });
+    Object.keys(pr.signoffs).forEach(function (d) { if (d < cutoff) { agg(d).signoffs++; delete pr.signoffs[d]; } });
+    var months = Object.keys(pr.months).sort(); if (months.length > 60) months.slice(0, months.length - 60).forEach(function (m) { delete pr.months[m]; });
+    if (pr.minutes && typeof pr.minutes === 'object' && !Object.keys(pr.minutes).length) delete pr.minutes;
+    // practice state of old pieces (no longer assigned and not practiced for 4 months)
+    var current = {}; safe(function () { var L = MQ.lessons.load(); (L ? L.pieces : []).forEach(function (p) { current[p.id] = 1; }); });
+    var old = dayStr(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 120));
+    Object.keys(pr.pieces).forEach(function (id) { var s = pr.pieces[id] || {}; if (!current[id] && (!s.last || s.last < old)) delete pr.pieces[id]; });
+    var ids = Object.keys(pr.pieces);
+    if (ids.length > S.SIZE.maxPieceStates) ids.sort(function (a, b) { return String(pr.pieces[a].last || '').localeCompare(String(pr.pieces[b].last || '')); }).slice(0, ids.length - S.SIZE.maxPieceStates).forEach(function (id) { delete pr.pieces[id]; });
+    // his songs: the newest stay in progress (synced); older ones move to a local archive on this laptop
+    if (Array.isArray(P.songs) && P.songs.length > keepSongs) {
+      var move = P.songs.slice(0, P.songs.length - keepSongs);
+      if (opts.archive !== false) { var arch = MQ.store.get(ARCHIVE, []); if (!Array.isArray(arch)) arch = []; MQ.store.set(ARCHIVE, arch.concat(move).slice(-500)); }
+      P.songs = P.songs.slice(-keepSongs);
+    }
+    var sk = Object.keys(P.srs || {});
+    if (sk.length > S.SIZE.maxSrs) sk.sort(function (a, b) { return (P.srs[a].seen || 0) - (P.srs[b].seen || 0) || (P.srs[a].due || 0) - (P.srs[b].due || 0); }).slice(0, sk.length - S.SIZE.maxSrs).forEach(function (k) { delete P.srs[k]; });
+    return P;
+  };
+  MQ.progressSize = function (P) { return JSON.stringify(P || MQ.P).length; };
+  /** compact, and compact harder if it is still big; called at start and after quests */
+  MQ.keepSmall = function () {
+    if (!MQ.P) return 0;
+    MQ.compact(MQ.P);
+    var n = MQ.progressSize();
+    if (n > S.SIZE.target) { MQ.compact(MQ.P, null, { keepDays: 21, keepSongs: 25 }); n = MQ.progressSize(); }
+    return n;
+  };
+  MQ.archivedSongs = function () { var a = MQ.store.get(ARCHIVE, []); return Array.isArray(a) ? a : []; };
 })();
 
 /* 99-main.js */
@@ -3327,6 +3594,8 @@
   };
   MQ.boot = function () {
     MQ.P = MQ.load();
+    if (MQ.sync) MQ.sync.preBoot();
+    if (MQ.keepSmall) MQ.keepSmall();
     MQ.applyLook();
     if (!MQ.storageOK || window.MQ_PREVIEW) { var b = document.getElementById('previewBanner'); if (b) b.hidden = false; }
     try { if (window.HyruleMusic && MQ.P.settings.music === false) window.HyruleMusic.setMusicVolume(0); } catch (e) {}
@@ -3341,6 +3610,7 @@
     if (MQ.P.nickname) MQ.home(); else MQ.go('welcome', {}, { replace: true });
     document.documentElement.classList.add('ready');
     MQ.booted = true;
+    if (MQ.sync) MQ.sync.start(); // after the first render; never waits on the network
   };
   function start() { try { MQ.boot(); } catch (e) { MQ.logError(e); var s = document.getElementById('screen'); if (s) s.innerHTML = '<div class="card center"><p class="say">Something went wrong. Please reload.</p></div>'; } }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
