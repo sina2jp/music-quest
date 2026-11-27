@@ -4,7 +4,7 @@
   'use strict';
   var G = window;
   var MQ = (G.MQ = G.MQ || {});
-  MQ.version = '202611270020';
+  MQ.version = '202611270850';
   MQ.app = 'music';
   MQ.speed = 1; // tests raise this to run rhythm items faster
 
@@ -107,7 +107,7 @@
     if (!p || typeof p !== 'object') return f;
     Object.keys(f).forEach(function (k) {
       if (p[k] == null) p[k] = f[k];
-      else if (typeof f[k] === 'object' && !Array.isArray(f[k])) Object.keys(f[k]).forEach(function (j) { if (p[k][j] == null) p[k][j] = f[k][j]; });
+      else if (f[k] && typeof f[k] === 'object' && !Array.isArray(f[k]) && p[k] && typeof p[k] === 'object') Object.keys(f[k]).forEach(function (j) { if (p[k][j] == null) p[k][j] = f[k][j]; });
     });
     return p;
   };
