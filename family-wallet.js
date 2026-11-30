@@ -1,6 +1,19 @@
 /*!
- * family-wallet.js 1.2 — the Family Wallet shared by Math Arena, Language Quest, Code Quest and Music Quest.
+ * family-wallet.js 1.3 — the Family Wallet shared by Math Arena, Language Quest, Code Quest and Music Quest.
  * Copy this file unchanged into every app (same origin, same localStorage). No dependencies, no framework, no network.
+ *
+ * 1.3 LEARNING TIME -> TOKENS (the reward currency; ship with family-sync.js 1.2)
+ *   Time: startTracker(app, { isLearning }) counts seconds only while the tab is visible AND focused, there was real input
+ *     in the last 60 s (key, pointer, touch; hosts call tracker.poke() for MIDI notes, mic activity, input inside iframes)
+ *     and isLearning() is true. One tab per app counts (a lease); gaps (sleep, background) never count; midnight splits.
+ *     familyApps.time.v1 = seconds per device x local day x app; each device grows only its own rows; totals = the sum.
+ *   Tokens (computed, nothing to collect): day tokens = min(dailyMax, floor(day minutes / perMinutes)) (defaults 10, 6;
+ *     dated rules from the Hub), +6 for every full Triforce set in the shard balance, minus ticket prices (default 6),
+ *     +/- grown-up adjustments, minus the missed-day rule (on by default: a past day under 20 minutes takes 2, never
+ *     below 0, from the day after tokens start; a grown-up can excuse a day). Daily goal 60 min: 1 hour = 6 = 1 reward.
+ *   timeToday() timeWeek(offset) timeDays(n) timeByDevice(from, to) tokens() tokenLedger() tokenSettings() priceFor(id)
+ *   adjustTokens(n, reason, requestId) excuseDay(day, reason, requestId) makeTokenSettings(prev, change)
+ *   UI: mountTodayChip(el, opts) mountTimeToday(el, opts) openTimeToday(opts)
  *
  * 1.2 ANTI-FARMING ("rewards only for new learning"; settings.noRepeats, on by default)
  *   earnOnce(app, onceId, shards, label) -> { paid, banked, reason: 'repeat' | 'cap' | 'guessing' | null }
@@ -73,13 +86,15 @@
   // CORE: storage, the shared ledger (shards + rupees), earning rules, rewards, tickets, the market and the inventory.
   // ===================================================================================================================
   var VERSION = 1; // the data version of familyApps.wallet.v1
-  var MODULE_VERSION = '1.2.0';
+  var MODULE_VERSION = '1.3.0';
   var KEYS = {
     wallet: 'familyApps.wallet.v1',
     inventory: 'familyApps.inventory.v1',
     rewards: 'familyApps.rewards.v1',
     tickets: 'familyApps.tickets.v1',
     time: 'familyApps.walletTime.v1', // active minutes per app per local day (small; written while he learns)
+    timeLog: 'familyApps.time.v1', // 1.3: seconds per device x local day x app (the source of minutes and tokens)
+    tokens: 'familyApps.tokens.v1', // 1.3: token operations (ticket spends, grown-up adjustments, notes) + start day
   };
   // The apps registry (generic over N apps). piece: 'triangle' (a Triforce piece) or 'note' (the Ocarina note).
   var APP_INFO = {
@@ -223,6 +238,12 @@
       root.addEventListener('storage', function (e) {
         if (!e || e.key == null) return emit('all');
         for (var k in KEYS) if (KEYS[k] === e.key) return emit(k);
+        return undefined;
+      });
+      // 1.3: family-sync writes in this tab too (a pull from another laptop): re-render at once (the chip, the wallet)
+      root.addEventListener('familysync:update', function (e) {
+        var keys = (e && e.detail && e.detail.keys) || [];
+        for (var i = 0; i < keys.length; i++) for (var k in KEYS) if (KEYS[k] === keys[i]) return emit(k);
         return undefined;
       });
     }
@@ -463,6 +484,7 @@
     if (!granted) return { granted: 0, why: 'cap' };
     if (kind !== 'time') markDay(app);
     streakCheck(app);
+    noteTriforces();
     return { granted: granted, why: 'ok' };
   }
   /** +50 rupees once a day when he earned shards in every app in the set today. */
@@ -717,8 +739,10 @@
     if (!isApp(app)) return 0;
     ms = Math.min(Number(ms) || 0, 120000); // one tick never adds more than two minutes (sleep / resume guard)
     if (ms <= 0 || guessing(app)) return 0;
+    var at = opts && opts.at != null ? Number(opts.at) : now();
+    addTime(app, ms, at); // 1.3: every learning second counts here (review too); minutes and tokens come from this log
     var t = readTime();
-    var day = dayKey(now());
+    var day = dayKey(at);
     var d = (t.days[day] = t.days[day] || {});
     var s = settings();
     d[app] = (d[app] || 0) + ms;
@@ -727,6 +751,7 @@
     writeTime(t);
     var earnMs = d[app] - ((d.rep && d.rep[app]) || 0);
     var due = Math.min(s.dailyTimeCap, Math.floor(earnMs / (s.minutesPerShard * 60000)));
+    if (day !== dayKey(now())) return 0; // the part of a tick before midnight: minutes only
     var w = load();
     if (hasDueBank(w, app, day)) { releaseBanked(app); w = load(); }
     var have = eventsOn(w, app, day, function (e) { return e.kind === 'time'; });
@@ -736,43 +761,607 @@
     return got;
   }
   /**
-   * The activity tracker: counts time only while the page is visible, there was an interaction in the last minute and
-   * isLearning() says he is on a learning screen. Returns stop(). (env lets tests pass a fake document and clock.)
+   * The activity tracker (1.3). Counts learning time only while the tab is visible and focused, there was real input in
+   * the last 60 s and isLearning() is true. Hosts call poke() for activity the page cannot see (MIDI notes, mic activity,
+   * input inside iframes). One tab per app counts (a short lease); a gap between ticks (sleep, a throttled or hidden tab)
+   * never counts; a tick across midnight is split between the two days. Returns { tick, poke, stop }.
    */
   function startTracker(app, opts) {
     opts = opts || {};
     var doc = opts.document || (root && root.document);
     var target = opts.target || root;
     var every = opts.intervalMs || 5000;
-    var last = now();
+    var tab = 't' + rid(10);
+    var last = -Infinity; // no time counts before the first real input
     var lastTick = now();
     var poke = function () {
       last = now();
     };
     var evs = ['pointerdown', 'keydown', 'touchstart', 'wheel', 'input'];
     if (target && target.addEventListener) for (var i = 0; i < evs.length; i++) target.addEventListener(evs[i], poke, true);
+    function visible() {
+      return !doc || doc.visibilityState === undefined || doc.visibilityState === 'visible';
+    }
+    function focused() {
+      if (typeof opts.hasFocus === 'function') return !!opts.hasFocus();
+      try {
+        return !doc || typeof doc.hasFocus !== 'function' || doc.hasFocus();
+      } catch (e) {
+        return true;
+      }
+    }
     var tick = function () {
       var t = now();
       var dt = t - lastTick;
       lastTick = t;
-      var visible = !doc || doc.visibilityState === undefined || doc.visibilityState === 'visible';
       var learning = typeof opts.isLearning === 'function' ? !!opts.isLearning() : true;
+      var ok = dt > 0 && dt <= every * 2.5 && visible() && focused() && learning && t - last <= settings().idleMs;
+      if (!ok) {
+        dropLease(app, tab);
+        return 0;
+      }
+      if (!takeLease(app, tab, t, every)) return 0;
       var rep = typeof opts.isRepeat === 'function' ? !!opts.isRepeat() : !!opts.repeat;
-      if (visible && learning && t - last <= settings().idleMs) tickActive(app, Math.min(dt, every * 2), { repeat: rep });
+      var mid = new Date(new Date(t).getFullYear(), new Date(t).getMonth(), new Date(t).getDate()).getTime();
+      if (t - dt < mid) {
+        tickActive(app, mid - (t - dt), { repeat: rep, at: mid - 1 });
+        return tickActive(app, t - mid, { repeat: rep, at: t });
+      }
+      return tickActive(app, dt, { repeat: rep, at: t });
     };
+    var onVis = function () {
+      if (!visible()) dropLease(app, tab);
+      lastTick = now(); // the time spent hidden never counts
+    };
+    if (doc && doc.addEventListener) doc.addEventListener('visibilitychange', onVis);
     var id = (opts.setInterval || setInterval)(tick, every);
     return {
       tick: tick,
       poke: poke,
+      tab: tab,
       stop: function () {
         (opts.clearInterval || clearInterval)(id);
+        dropLease(app, tab);
         if (target && target.removeEventListener) for (var j = 0; j < evs.length; j++) target.removeEventListener(evs[j], poke, true);
+        if (doc && doc.removeEventListener) doc.removeEventListener('visibilitychange', onVis);
       },
     };
+  }
+  function takeLease(app, tab, t, every) {
+    var l = readJSON(LEASE_KEY);
+    if (!l || typeof l !== 'object') l = {};
+    var e = l[app];
+    if (e && e.tab !== tab && Number(e.until) > t) return false;
+    l[app] = { tab: tab, until: t + every * 3 };
+    writeJSON(LEASE_KEY, l);
+    return true;
+  }
+  function dropLease(app, tab) {
+    var l = readJSON(LEASE_KEY);
+    if (l && l[app] && l[app].tab === tab) {
+      delete l[app];
+      writeJSON(LEASE_KEY, l);
+    }
+  }
+
+  // =================================================================================================================
+  // 1.3: LEARNING TIME (per device) AND TOKENS
+  //   familyApps.time.v1   { v:1, devices:{ <id>:{ days:{ 'YYYY-MM-DD':{ math:s, language:s, code:s, music:s } }, at } },
+  //                          old:{ 'YYYY-MM-DD': s } }. Each device grows only its own counters (merge = max per device x
+  //                          day x app); days older than 70 are folded into old (one total per day). Minutes per (day, app)
+  //                          = the sum over devices, or the legacy walletTime figure if larger (a laptop still on 1.2).
+  //   familyApps.tokens.v1 { v:1, start:'YYYY-MM-DD', ops:{ <id>:{ at, n, kind, why, ref? } } } (union by id; start = min)
+  //   Settings (grown-up, familyApps.rewards.v1.tokens): { rules:[{ from, perMinutes, dailyMax }], ticketPrice,
+  //                          prices:{ rewardId: n }, missed:[{ from, to, goalMin, take }], triforceTokens, dailyGoalMinutes }.
+  //                          Changes are dated, so past days keep the rule they had. No `missed` field = the default
+  //                          rule (under 20 min takes 2) from the start; an empty list = off.
+  // =================================================================================================================
+  var TIME_KEY = 'familyApps.time.v1';
+  var TOK_KEY = 'familyApps.tokens.v1';
+  var DEV_KEY = 'familyApps.device.v1';
+  var LEASE_KEY = 'familyApps.timeLease.v1';
+  var SYNC_CFG = 'familyApps.sync.v1';
+  var TIME_DAYS = 70;
+  var EPOCH_DAY = '2000-01-01';
+  var TOKEN_DEFAULTS = { perMinutes: 10, dailyMax: 6, ticketPrice: 6, goalMin: 20, take: 2, triforceTokens: 6, dailyGoalMinutes: 60 };
+  function defaultMissed() {
+    return [{ from: EPOCH_DAY, to: null, goalMin: TOKEN_DEFAULTS.goalMin, take: TOKEN_DEFAULTS.take }];
+  }
+  function rawGet(k) {
+    try {
+      var v = store().getItem(k);
+      return v == null ? null : String(v);
+    } catch (e) {
+      return null;
+    }
+  }
+  function rid(n) {
+    var abc = 'abcdefghijkmnpqrstuvwxyz23456789';
+    var out = '';
+    for (var i = 0; i < n; i++) out += abc[Math.floor(Math.random() * abc.length)];
+    return out;
+  }
+  function isDay(d) {
+    return /^\d{4}-\d{2}-\d{2}$/.test(String(d || ''));
+  }
+  function dayAdd(day, n) {
+    var p = String(day).split('-');
+    return dayKey(new Date(+p[0], +p[1] - 1, +p[2] + n, 12).getTime());
+  }
+  /** This device's id: the family-sync device id when connected, else a local one (made on the first time write). */
+  function deviceId(create) {
+    var c = readJSON(SYNC_CFG);
+    if (c && typeof c.deviceId === 'string' && /^[A-Za-z0-9_-]{3,40}$/.test(c.deviceId)) return c.deviceId;
+    var d = rawGet(DEV_KEY);
+    if (d && /^[A-Za-z0-9_-]{3,40}$/.test(d)) return d;
+    if (!create) return null;
+    d = 'd-' + rid(12);
+    try {
+      store().setItem(DEV_KEY, d);
+    } catch (e) {}
+    return d;
+  }
+  function appOrder(a, b) {
+    var ia = APPS.indexOf(a), ib = APPS.indexOf(b);
+    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || (a < b ? -1 : a > b ? 1 : 0);
+  }
+  /** The canonical text form of the time log (sorted keys, no empty days): the same data gives the same text everywhere. */
+  function canonTime(log) {
+    var out = { v: 1, devices: {}, old: {} };
+    Object.keys(log.devices || {}).sort().forEach(function (id) {
+      var dv = log.devices[id] || {};
+      var days = {};
+      Object.keys(dv.days || {}).sort().forEach(function (d) {
+        var x = dv.days[d] || {};
+        var o = {};
+        Object.keys(x).sort(appOrder).forEach(function (a) {
+          var v = Math.round(Number(x[a]) || 0);
+          if (v > 0) o[a] = v;
+        });
+        if (Object.keys(o).length) days[d] = o;
+      });
+      var dvo = { days: days };
+      if (dv.at) dvo.at = String(dv.at);
+      out.devices[id] = dvo;
+    });
+    Object.keys(log.old || {}).sort().forEach(function (d) {
+      var v = Math.round(Number(log.old[d]) || 0);
+      if (v > 0) out.old[d] = v;
+    });
+    return out;
+  }
+  function readTimeLog() {
+    var v = readJSON(TIME_KEY);
+    var log = { v: 1, devices: {}, old: {} };
+    if (!v || typeof v !== 'object') return log;
+    if (v.devices && typeof v.devices === 'object') {
+      for (var id in v.devices) {
+        var dv = v.devices[id];
+        if (dv && typeof dv === 'object' && dv.days && typeof dv.days === 'object') log.devices[id] = { days: dv.days, at: dv.at };
+      }
+    }
+    if (v.old && typeof v.old === 'object') for (var d in v.old) if (isDay(d) && Number(v.old[d]) > 0) log.old[d] = Math.round(Number(v.old[d]));
+    return log;
+  }
+  /** Fold days older than 70 into one total per day (devices + the legacy figure, whichever is larger per app). */
+  function foldOld(log, legacy, today) {
+    var cut = dayAdd(today, -TIME_DAYS);
+    var days = {};
+    for (var id in log.devices) for (var d in log.devices[id].days) if (d < cut) days[d] = 1;
+    for (var d2 in legacy.days || {}) if (isDay(d2) && d2 < cut) days[d2] = 1;
+    for (var day in days) {
+      if (log.old[day] != null) continue;
+      var c = combinedDay(log, legacy, day);
+      if (c.total > 0) log.old[day] = c.total;
+    }
+    for (var id2 in log.devices) for (var d3 in log.devices[id2].days) if (d3 < cut || log.old[d3] != null) delete log.devices[id2].days[d3];
+  }
+  /** One day's seconds per app over all devices (or the legacy walletTime figure if larger). */
+  function combinedDay(log, legacy, day) {
+    if (log.old[day] != null) return { apps: {}, total: log.old[day], folded: true };
+    var out = {};
+    var tot = 0;
+    var lg = legacy && legacy.days && legacy.days[day];
+    for (var i = 0; i < APPS.length; i++) {
+      var a = APPS[i];
+      var sum = 0;
+      for (var id in log.devices) {
+        var x = log.devices[id].days[day];
+        if (x && Number(x[a]) > 0) sum += Number(x[a]);
+      }
+      var ls = lg && Number(lg[a]) > 0 ? Math.floor(Number(lg[a]) / 1000) : 0;
+      out[a] = Math.max(sum, ls);
+      tot += out[a];
+    }
+    return { apps: out, total: tot, folded: false };
+  }
+  /** Whole minutes per app that add up to floor(total seconds / 60) (largest remainder), so every table sums. */
+  function splitMinutes(appsSec) {
+    var tot = 0, out = {}, rest = [];
+    for (var i = 0; i < APPS.length; i++) {
+      var sec = Math.max(0, Number(appsSec[APPS[i]]) || 0);
+      tot += sec;
+      out[APPS[i]] = Math.floor(sec / 60);
+      rest.push({ a: APPS[i], r: sec % 60 });
+    }
+    var left = Math.floor(tot / 60);
+    for (var j = 0; j < APPS.length; j++) left -= out[APPS[j]];
+    rest.sort(function (x, y) { return y.r - x.r; });
+    for (var k = 0; k < rest.length && left > 0; k++, left--) out[rest[k].a]++;
+    return out;
+  }
+  var carry = {};
+  var startChecked = false;
+  /** Add learning time for this device (seconds; the sub-second rest is carried in memory). */
+  function addTime(app, ms, at) {
+    if (!isApp(app) || !(ms > 0)) return 0;
+    var t = at == null ? now() : at;
+    var day = dayKey(t);
+    var ck = app + '|' + day;
+    carry[ck] = (carry[ck] || 0) + ms;
+    var sec = Math.floor(carry[ck] / 1000);
+    if (sec <= 0) return 0;
+    carry[ck] -= sec * 1000;
+    var id = deviceId(true);
+    var log = readTimeLog();
+    var dv = log.devices[id] || (log.devices[id] = { days: {} });
+    var d = dv.days[day] || (dv.days[day] = {});
+    d[app] = (Number(d[app]) || 0) + sec;
+    dv.at = iso(now());
+    foldOld(log, readTime(), dayKey(now()));
+    writeJSON(TIME_KEY, canonTime(log));
+    if (!startChecked) {
+      startChecked = true;
+      ensureStart();
+    }
+    emit('time');
+    return sec;
+  }
+
+  // ---------- token settings (from the grown-up's familyApps.rewards.v1.tokens) ----------
+  function tokenSettings() {
+    var r = readJSON(KEYS.rewards) || {};
+    var t = r.tokens && typeof r.tokens === 'object' ? r.tokens : {};
+    var rules = (Array.isArray(t.rules) ? t.rules : [])
+      .filter(function (x) { return x && isDay(x.from); })
+      .map(function (x) { return { from: x.from, perMinutes: clampInt(x.perMinutes, 1, 120, TOKEN_DEFAULTS.perMinutes), dailyMax: clampInt(x.dailyMax, 0, 50, TOKEN_DEFAULTS.dailyMax) }; })
+      .sort(function (a, b) { return a.from < b.from ? -1 : a.from > b.from ? 1 : 0; });
+    var missed = (Array.isArray(t.missed) ? t.missed : defaultMissed())
+      .filter(function (x) { return x && isDay(x.from) && (x.to == null || isDay(x.to)); })
+      .map(function (x) { return { from: x.from, to: x.to || null, goalMin: clampInt(x.goalMin, 1, 240, TOKEN_DEFAULTS.goalMin), take: clampInt(x.take, 1, 20, TOKEN_DEFAULTS.take) }; })
+      .sort(function (a, b) { return a.from < b.from ? -1 : a.from > b.from ? 1 : 0; });
+    var prices = {};
+    if (t.prices && typeof t.prices === 'object') for (var k in t.prices) prices[String(k).slice(0, 40)] = clampInt(t.prices[k], 1, 100, TOKEN_DEFAULTS.ticketPrice);
+    var ts = { configured: !!(r.tokens && typeof r.tokens === 'object'), rules: rules, missed: missed, prices: prices, ticketPrice: clampInt(t.ticketPrice, 1, 100, TOKEN_DEFAULTS.ticketPrice), triforceTokens: clampInt(t.triforceTokens, 0, 50, TOKEN_DEFAULTS.triforceTokens), dailyGoalMinutes: clampInt(t.dailyGoalMinutes, 10, 600, TOKEN_DEFAULTS.dailyGoalMinutes) };
+    var today = dayKey(now());
+    var cur = ruleOn(ts, today);
+    var mo = missedOn(ts, today);
+    var next = missedOn(ts, dayAdd(today, 1));
+    ts.perMinutes = cur.perMinutes;
+    ts.dailyMax = cur.dailyMax;
+    ts.missedRule = !!(mo || next);
+    var mref = mo || next || missed[missed.length - 1] || { goalMin: TOKEN_DEFAULTS.goalMin, take: TOKEN_DEFAULTS.take };
+    ts.goalMin = mref.goalMin;
+    ts.take = mref.take;
+    return ts;
+  }
+  function ruleOn(ts, day) {
+    var r = { from: EPOCH_DAY, perMinutes: TOKEN_DEFAULTS.perMinutes, dailyMax: TOKEN_DEFAULTS.dailyMax };
+    for (var i = 0; i < ts.rules.length; i++) if (ts.rules[i].from <= day) r = ts.rules[i];
+    return r;
+  }
+  function missedOn(ts, day) {
+    for (var i = ts.missed.length - 1; i >= 0; i--) {
+      var m = ts.missed[i];
+      if (m.from <= day && (m.to == null || day < m.to)) return m;
+    }
+    return null;
+  }
+  /**
+   * The next familyApps.rewards.v1.tokens object for a change made today: { perMinutes, dailyMax, ticketPrice, prices,
+   * missedRule (true/false), goalMin, take, triforceTokens, dailyGoalMinutes }. Minutes-per-token and daily-max changes
+   * start today; missed-day changes start tomorrow (turning it off spares today too).
+   */
+  function makeTokenSettings(prev, change, todayIn) {
+    prev = prev && typeof prev === 'object' ? prev : {};
+    change = change || {};
+    var today = isDay(todayIn) ? todayIn : dayKey(now());
+    var out = {};
+    for (var k in prev) out[k] = prev[k];
+    var rules = Array.isArray(prev.rules) ? prev.rules.filter(function (x) { return x && isDay(x.from); }).map(function (x) { return { from: x.from, perMinutes: x.perMinutes, dailyMax: x.dailyMax }; }) : [];
+    var cur = ruleOn({ rules: rules }, today);
+    var pm = change.perMinutes != null ? clampInt(change.perMinutes, 1, 120, cur.perMinutes) : cur.perMinutes;
+    var dm = change.dailyMax != null ? clampInt(change.dailyMax, 0, 50, cur.dailyMax) : cur.dailyMax;
+    if (pm !== cur.perMinutes || dm !== cur.dailyMax) {
+      if (!rules.length) rules.push({ from: EPOCH_DAY, perMinutes: TOKEN_DEFAULTS.perMinutes, dailyMax: TOKEN_DEFAULTS.dailyMax });
+      rules = rules.filter(function (x) { return x.from !== today; });
+      rules.push({ from: today, perMinutes: pm, dailyMax: dm });
+      rules.sort(function (a, b) { return a.from < b.from ? -1 : 1; });
+    }
+    out.rules = rules;
+    var missed = (Array.isArray(prev.missed) ? prev.missed : defaultMissed()).filter(function (x) { return x && isDay(x.from); }).map(function (x) {
+      return { from: x.from, to: x.to || null, goalMin: clampInt(x.goalMin, 1, 240, TOKEN_DEFAULTS.goalMin), take: clampInt(x.take, 1, 20, TOKEN_DEFAULTS.take) };
+    });
+    var open = null;
+    for (var i = 0; i < missed.length; i++) if (missed[i].to == null) open = missed[i];
+    var wantOn = change.missedRule != null ? !!change.missedRule : !!open;
+    var goal = change.goalMin != null ? clampInt(change.goalMin, 1, 240, TOKEN_DEFAULTS.goalMin) : open ? open.goalMin : TOKEN_DEFAULTS.goalMin;
+    var take = change.take != null ? clampInt(change.take, 1, 20, TOKEN_DEFAULTS.take) : open ? open.take : TOKEN_DEFAULTS.take;
+    var tomorrow = dayAdd(today, 1);
+    if (open && (!wantOn || goal !== open.goalMin || take !== open.take)) {
+      if (open.from > today) missed = missed.filter(function (x) { return x !== open; }); // not started yet
+      else open.to = wantOn ? tomorrow : today; // a change starts tomorrow; turning it off spares today too
+      open = null;
+    }
+    if (wantOn && !open) missed.push({ from: tomorrow, to: null, goalMin: goal, take: take });
+    out.missed = missed;
+    if (change.triforceTokens != null) out.triforceTokens = clampInt(change.triforceTokens, 0, 50, TOKEN_DEFAULTS.triforceTokens);
+    if (change.dailyGoalMinutes != null) out.dailyGoalMinutes = clampInt(change.dailyGoalMinutes, 10, 600, TOKEN_DEFAULTS.dailyGoalMinutes);
+    if (change.ticketPrice != null) out.ticketPrice = clampInt(change.ticketPrice, 1, 100, TOKEN_DEFAULTS.ticketPrice);
+    if (change.prices && typeof change.prices === 'object') {
+      var pr = {};
+      for (var p in change.prices) if (change.prices[p] != null) pr[String(p).slice(0, 40)] = clampInt(change.prices[p], 1, 100, TOKEN_DEFAULTS.ticketPrice);
+      out.prices = pr;
+    }
+    out.updatedAt = iso(now());
+    return out;
+  }
+  /**
+   * A reward's price in tokens: its own price, else the ticket price (6). Until token settings exist (a wallet just
+   * moved from 1.2), a reward's old Triforce cost N counts as N x 6 (a full set's worth each); the Hub keeps those
+   * as their own prices when it first saves token settings.
+   */
+  function priceFor(rewardId, ts) {
+    ts = ts || tokenSettings();
+    if (ts.prices[rewardId] != null) return ts.prices[rewardId];
+    if (!ts.configured) {
+      var c = settings().costs[rewardId];
+      if (c != null) return Math.max(1, clampInt(c, 1, 5, 1) * (ts.triforceTokens || ts.ticketPrice));
+    }
+    return ts.ticketPrice;
+  }
+
+  // ---------- token operations (familyApps.tokens.v1) ----------
+  function readTokens() {
+    var v = readJSON(TOK_KEY);
+    var out = { v: 1, start: null, ops: {} };
+    if (v && typeof v === 'object') {
+      if (isDay(v.start)) out.start = v.start;
+      if (v.ops && typeof v.ops === 'object') {
+        for (var id in v.ops) {
+          var o = v.ops[id];
+          if (o && typeof o === 'object' && isFinite(Number(o.n))) out.ops[id] = o;
+        }
+      }
+    }
+    return out;
+  }
+  function canonTokens(tk) {
+    var o = { v: 1 };
+    if (tk.start) o.start = tk.start;
+    o.ops = {};
+    Object.keys(tk.ops || {}).sort().forEach(function (k) { o.ops[k] = tk.ops[k]; });
+    return o;
+  }
+  function writeTokens(tk) {
+    var ok = writeJSON(TOK_KEY, canonTokens(tk));
+    if (ok) emit('tokens');
+    return ok;
+  }
+  /** The first 1.3 write: tokens start today; full Triforce sets already in the balance count as tokens (+ a note). */
+  function ensureStart() {
+    var tk = readTokens();
+    if (tk.start) return tk;
+    tk.start = dayKey(now());
+    var T = balanceOf(load()).triforces || 0;
+    var per = tokenSettings().triforceTokens;
+    for (var k = 1; k <= T; k++) if (!tk.ops['tri:' + k]) tk.ops['tri:' + k] = { at: iso(now()), n: per, kind: 'triforce', why: 'Full set #' + k };
+    tk.ops['note:1.3'] = { at: iso(now()), n: 0, kind: 'note', why: T ? 'Tickets now cost tokens. Your ' + T + ' full ' + (T === 1 ? 'set is' : 'sets are') + ' worth ' + T * per + ' tokens.' : 'Tickets now cost tokens. Learning time earns tokens.' };
+    writeTokens(tk);
+    return tk;
+  }
+  /** Date the full sets in the balance (for the ledger and the day order). The bonus itself is always 3 x full sets. */
+  function noteTriforces() {
+    var tk = readTokens();
+    if (!tk.start) return;
+    var T = balanceOf(load()).triforces || 0;
+    var ch = false;
+    for (var k = 1; k <= T; k++) {
+      if (!tk.ops['tri:' + k]) {
+        tk.ops['tri:' + k] = { at: iso(now()), n: tokenSettings().triforceTokens, kind: 'triforce', why: 'Full set #' + k };
+        ch = true;
+      }
+    }
+    if (ch) writeTokens(tk);
+  }
+  /**
+   * Everything about tokens, computed from the shared data (the same on every laptop and in the Hub):
+   * { balance, raw, today:{ minutes, tokens, perMinutes, dailyMax, nextIn, capped }, start, triforces, lines:[…] }.
+   */
+  function tokenState() {
+    var t = now();
+    var today = dayKey(t);
+    var ts = tokenSettings();
+    var log = readTimeLog();
+    var legacy = readTime();
+    var tk = readTokens();
+    var start = tk.start && tk.start <= today ? tk.start : today;
+    var T = balanceOf(load()).triforces || 0;
+    var opsBy = {};
+    var excused = {};
+    for (var id in tk.ops) {
+      if (/^tri:\d+$/.test(id)) continue;
+      var o = tk.ops[id];
+      if (o.kind === 'excuse' || /^excuse:/.test(id)) {
+        var xd = isDay(o.day) ? o.day : id.slice(7);
+        if (isDay(xd)) excused[xd] = o;
+        continue;
+      }
+      var od = dayKey(timeOf(o.at));
+      if (od < start) od = start;
+      if (od > today) od = today;
+      (opsBy[od] = opsBy[od] || []).push({ id: id, o: o });
+    }
+    var triBy = {};
+    for (var k = 1; k <= T; k++) {
+      var op = tk.ops['tri:' + k];
+      var td = op ? dayKey(timeOf(op.at)) : today;
+      if (td < start) td = start;
+      if (td > today) td = today;
+      (triBy[td] = triBy[td] || []).push(k);
+    }
+    var bal = 0;
+    var lines = [];
+    var timeTokens = 0;
+    var spent = 0;
+    var todayInfo = null;
+    var guardN = 0;
+    for (var d = start; d <= today && guardN < 20000; d = dayAdd(d, 1), guardN++) {
+      var c = combinedDay(log, legacy, d);
+      var mins = Math.floor(c.total / 60);
+      var r = ruleOn(ts, d);
+      var tok = Math.min(r.dailyMax, Math.floor(mins / r.perMinutes));
+      bal += tok;
+      timeTokens += tok;
+      if (mins > 0 || d === today) lines.push({ id: 'time:' + d, day: d, at: d + 'T23:59:59', kind: 'time', n: tok, minutes: mins, why: mins + ' min of learning' + (tok >= r.dailyMax && r.dailyMax > 0 ? ' (daily max)' : '') });
+      (triBy[d] || []).forEach(function (kk) {
+        bal += ts.triforceTokens;
+        lines.push({ id: 'tri:' + kk, day: d, at: (tk.ops['tri:' + kk] && tk.ops['tri:' + kk].at) || d + 'T12:00:00', kind: 'triforce', n: ts.triforceTokens, why: 'Full set #' + kk + ' (+' + ts.triforceTokens + ')' });
+      });
+      (opsBy[d] || []).sort(function (x, y) { return timeOf(x.o.at) - timeOf(y.o.at); }).forEach(function (e) {
+        var n = Math.round(Number(e.o.n) || 0);
+        bal += n;
+        if (n < 0 && e.o.kind === 'spend') spent += -n;
+        lines.push({ id: e.id, day: d, at: e.o.at, kind: e.o.kind || 'adjust', n: n, why: String(e.o.why || ''), ref: e.o.ref || null });
+      });
+      var m = d > start ? missedOn(ts, d) : null; // the missed-day rule starts the day after tokens start
+      if (d === today) {
+        var capped = r.dailyMax <= 0 || tok >= r.dailyMax;
+        todayInfo = { day: d, minutes: mins, seconds: c.total, apps: c.apps, tokens: tok, perMinutes: r.perMinutes, dailyMax: r.dailyMax, capped: capped, nextIn: capped ? null : r.perMinutes - (mins % r.perMinutes), missedGoal: m ? m.goalMin : null, missedTake: m ? m.take : 0, atRisk: !!(m && mins < m.goalMin && !excused[d]) };
+      } else if (m && mins < m.goalMin) {
+        if (excused[d]) {
+          lines.push({ id: 'excuse:' + d, day: d, at: d + 'T23:59:59.5', kind: 'excuse', n: 0, minutes: mins, why: 'Excused: ' + String(excused[d].why || 'a grown-up excused this day') });
+        } else {
+          var take = Math.min(m.take, Math.max(0, bal)); // never below 0
+          bal -= take;
+          lines.push({ id: 'missed:' + d, day: d, at: d + 'T23:59:59.5', kind: 'missed', n: -take, minutes: mins, why: 'Under ' + m.goalMin + ' min (' + mins + ' min)' + (take ? '' : ' \u00b7 nothing to take') });
+        }
+      }
+    }
+    lines.sort(function (x, y) { return x.day < y.day ? 1 : x.day > y.day ? -1 : timeOf(y.at) - timeOf(x.at); });
+    return { balance: Math.max(0, bal), raw: bal, start: start, today: todayInfo, triforces: T, triforceTokens: T * ts.triforceTokens, timeTokens: timeTokens, spent: spent, settings: ts, lines: lines, excused: excused };
+  }
+  function tokens() {
+    return tokenState();
+  }
+  function tokenLedger(opts) {
+    opts = opts || {};
+    var l = tokenState().lines;
+    return opts.limit ? l.slice(0, opts.limit) : l;
+  }
+  /** Today: { day, apps:{ app: minutes }, seconds, minutes, tokens, perMinutes, dailyMax, nextIn, capped, balance, goal,
+   *  tokensAtGoal, ticketPrice, missedRule, missedGoal, missedTake, atRisk (under the missed-day minimum today) }. */
+  function timeToday() {
+    var st = tokenState();
+    var td = st.today;
+    var apps = splitMinutes(td.apps);
+    var ts = st.settings;
+    return {
+      day: td.day, apps: apps, seconds: td.apps, minutes: td.minutes, tokens: td.tokens, perMinutes: td.perMinutes, dailyMax: td.dailyMax, nextIn: td.nextIn, capped: td.capped, balance: st.balance,
+      goal: ts.dailyGoalMinutes, tokensAtGoal: Math.min(td.dailyMax, Math.floor(ts.dailyGoalMinutes / td.perMinutes)), ticketPrice: ts.ticketPrice,
+      missedRule: ts.missedRule, missedGoal: td.missedGoal != null ? td.missedGoal : ts.goalMin, missedTake: td.missedTake || ts.take, atRisk: td.atRisk,
+    };
+  }
+  /** Days from..to (inclusive, 'YYYY-MM-DD'): [{ day, apps:{ app: min }, minutes, tokens, missed, counted }]. */
+  function timeRange(from, to, st) {
+    st = st || tokenState();
+    var ts = st.settings;
+    var log = readTimeLog();
+    var legacy = readTime();
+    var byLine = {};
+    var exc = {};
+    st.lines.forEach(function (l) { if (l.kind === 'missed') byLine[l.day] = l.n; if (l.kind === 'excuse') exc[l.day] = true; });
+    var out = [];
+    for (var d = from, n = 0; d <= to && n < 400; d = dayAdd(d, 1), n++) {
+      var c = combinedDay(log, legacy, d);
+      var apps = splitMinutes(c.apps);
+      var mins = Math.floor(c.total / 60);
+      var r = ruleOn(ts, d);
+      var counted = d >= st.start;
+      out.push({ day: d, apps: apps, minutes: mins, tokens: counted ? Math.min(r.dailyMax, Math.floor(mins / r.perMinutes)) : 0, missed: byLine[d] || 0, excused: !!exc[d], counted: counted, folded: c.folded });
+    }
+    return out;
+  }
+  /** A week (Sun-Sat; 0 = this week, 1 = last week): { from, to, days:[…], minutes, tokens }. */
+  function timeWeek(offset) {
+    var from = dayKey(addDays(weekStart(now()), -7 * (offset || 0)));
+    var days = timeRange(from, dayAdd(from, 6));
+    var tot = 0;
+    var tok = 0;
+    days.forEach(function (d) { tot += d.minutes; tok += d.tokens; });
+    return { from: from, to: dayAdd(from, 6), days: days, minutes: tot, tokens: tok };
+  }
+  /** The last n days, newest last. */
+  function timeDays(n) {
+    var today = dayKey(now());
+    return timeRange(dayAdd(today, -((n || 7) - 1)), today);
+  }
+  /** Minutes per device for days from..to: { deviceId: { minutes, days:{ day: minutes }, at } } (+ 'other': legacy-only). */
+  function timeByDevice(from, to) {
+    var log = readTimeLog();
+    var legacy = readTime();
+    var out = {};
+    var all = 0;
+    var sumDev = 0;
+    for (var d = from, n = 0; d <= to && n < 400; d = dayAdd(d, 1), n++) {
+      var c = combinedDay(log, legacy, d);
+      all += c.total;
+      for (var id in log.devices) {
+        var x = log.devices[id].days[d];
+        if (!x) continue;
+        var s = 0;
+        for (var a in x) s += Number(x[a]) || 0;
+        var o = out[id] || (out[id] = { seconds: 0, days: {}, at: log.devices[id].at || null });
+        o.seconds += s;
+        o.days[d] = Math.floor(s / 60);
+        sumDev += s;
+      }
+    }
+    for (var k in out) out[k].minutes = Math.floor(out[k].seconds / 60);
+    if (all - sumDev >= 60) out.other = { seconds: all - sumDev, minutes: Math.floor((all - sumDev) / 60), days: {}, at: null };
+    return out;
+  }
+  /** A grown-up excuses a day (sick, travel): that day's missed-day penalty does not apply. Hub request or PIN corner. */
+  function excuseDay(day, reason, requestId) {
+    if (!isDay(day) || day > dayKey(now())) return false;
+    ensureStart();
+    var tk = readTokens();
+    var id = 'excuse:' + day;
+    if (tk.ops[id]) return true;
+    var op = { at: iso(now()), n: 0, kind: 'excuse', day: day, why: String(reason || 'Excused by a grown-up').trim().slice(0, 80) || 'Excused by a grown-up' };
+    if (requestId) op.ref = 'rq:' + String(requestId).slice(0, 60);
+    tk.ops[id] = op;
+    return writeTokens(tk);
+  }
+  /** Grown-up adjustment of tokens (requestId makes it count once on every laptop). */
+  function adjustTokens(amount, reason, requestId) {
+    amount = Math.round(Number(amount) || 0);
+    if (!amount || !String(reason || '').trim()) return false;
+    var tk = ensureStart();
+    tk = readTokens();
+    var id = requestId ? 'rq:' + String(requestId).slice(0, 60) : 'adj:' + now().toString(36) + rid(4);
+    if (tk.ops[id]) return true;
+    if (amount < 0) {
+      amount = -Math.min(-amount, Math.max(0, tokenState().raw));
+      if (!amount) return false;
+    }
+    tk.ops[id] = { at: iso(now()), n: amount, kind: 'adjust', why: String(reason).slice(0, 80) };
+    return writeTokens(tk);
   }
 
   // ---------- parent adjustments ----------
   function adjust(app, amount, reason) {
+    if (app === 'tokens') return adjustTokens(amount, reason);
     amount = Math.round(Number(amount) || 0);
     if (!isApp(app) || !amount || !String(reason || '').trim()) return false;
     return updateWallet(function (w) {
@@ -816,11 +1405,13 @@
     var list = cleanRewards(v.rewards);
     if (!list.length) list = clone(DEFAULT_REWARDS);
     var costs = settings().costs;
+    var ts = tokenSettings();
     return {
       enabled: v.enabled !== false,
       weeklyCap: clampInt(v.weeklyCap, 0, 14, 5),
+      ticketPrice: ts.ticketPrice,
       list: list.map(function (r) {
-        return { id: r.id, emoji: r.emoji, text: r.text, cost: clampInt(costs[r.id], 1, 5, 1) };
+        return { id: r.id, emoji: r.emoji, text: r.text, cost: clampInt(costs[r.id], 1, 5, 1), price: priceFor(r.id, ts) };
       }),
     };
   }
@@ -846,6 +1437,14 @@
     var cur = settings().costs;
     var same = JSON.stringify(cur) === JSON.stringify(costs);
     if (!same) setSettings({ costs: costs });
+    var prices = null;
+    for (var j = 0; j < src.length; j++) if (src[j] && src[j].id && src[j].price != null) (prices = prices || {})[String(src[j].id).slice(0, 40)] = clampInt(src[j].price, 1, 100, TOKEN_DEFAULTS.ticketPrice);
+    if (prices || next.ticketPrice != null) {
+      var rv = readJSON(KEYS.rewards) || {};
+      rv.tokens = makeTokenSettings(rv.tokens, { prices: prices || undefined, ticketPrice: next.ticketPrice });
+      writeJSON(KEYS.rewards, rv);
+      emit('rewards');
+    }
     return rewards();
   }
 
@@ -912,38 +1511,24 @@
     }
     return short ? miss : null;
   }
-  /** Can he claim this reward now? why: 'ok' | 'short' | 'cap' (weekly ticket cap) | 'off' | 'unknown'. */
+  /** Can he claim this reward now? why: 'ok' | 'short' | 'cap' (weekly ticket cap) | 'off' | 'unknown'. 1.3: tokens. */
   function canClaim(rewardId) {
     var r = rewards();
-    var w = load();
-    var need = needFor(rewardId, w.settings);
+    var item = r.list.filter(function (x) { return x.id === rewardId; })[0];
+    var price = item ? item.price : tokenSettings().ticketPrice;
+    var need = { tokens: price };
     if (!r.enabled) return { ok: false, why: 'off', need: need, missing: {} };
-    if (!r.list.some(function (x) { return x.id === rewardId; })) return { ok: false, why: 'unknown', need: need, missing: {} };
-    var miss = missingFor(need, balanceOf(w));
-    if (miss) return { ok: false, why: 'short', need: need, missing: miss };
-    if (ticketsThisWeek(tickets(), now()) >= r.weeklyCap) return { ok: false, why: 'cap', need: need, missing: {} };
-    return { ok: true, why: 'ok', need: need, missing: {} };
+    if (!item) return { ok: false, why: 'unknown', need: need, missing: {} };
+    var have = tokenState().raw;
+    if (have < price) return { ok: false, why: 'short', need: need, missing: { tokens: price - Math.max(0, have) }, have: Math.max(0, have) };
+    if (ticketsThisWeek(tickets(), now()) >= r.weeklyCap) return { ok: false, why: 'cap', need: need, missing: {}, have: have };
+    return { ok: true, why: 'ok', need: need, missing: {}, have: have };
   }
-  /** In 'any' mode, take shards from the biggest balances (of the apps in the set) first. */
-  function spendPlan(need, b) {
-    var plan = {};
-    if (need.any == null) {
-      for (var a in need) if (isApp(a) && need[a] > 0) plan[a] = need[a];
-      return plan;
-    }
-    var left = {};
-    for (var i = 0; i < need.apps.length; i++) left[need.apps[i]] = b[need.apps[i]] || 0;
-    for (var n = 0; n < need.any; n++) {
-      var best = need.apps.slice().sort(function (x, y) { return left[y] - left[x] || APPS.indexOf(x) - APPS.indexOf(y); })[0];
-      left[best]--;
-      plan[best] = (plan[best] || 0) + 1;
-    }
-    return plan;
-  }
-  /** Claim a reward: spends the shards and adds a ticket (status 'earned'); a grown-up approves it with the PIN. */
+  /** Claim a reward: spends its price in tokens and adds a ticket (status 'earned'); a grown-up approves it with the PIN. */
   function claim(rewardId, app) {
     var c = canClaim(rewardId);
     if (!c.ok) return null;
+    ensureStart();
     var reward = rewards().list.filter(function (x) { return x.id === rewardId; })[0];
     var t = now();
     app = isApp(app) ? app : isApp(env.app) ? env.app : 'family';
@@ -956,27 +1541,17 @@
       earnedAt: iso(t),
       status: 'earned',
       usedAt: null,
-      cost: null,
+      cost: { tokens: reward.price },
     };
-    var spent = updateWallet(function (w) {
-      var need = needFor(rewardId, w.settings);
-      var b = balanceOf(w);
-      if (missingFor(need, b)) return false; // another tab spent first
-      var plan = spendPlan(need, b);
-      ticket.cost = { triforces: need.triforces };
-      for (var a in plan) {
-        ticket.cost[a] = plan[a];
-        addEvent(w, a, 'spend', -plan[a], 'Reward: ' + reward.text, 'claim', ticket.id);
-      }
-      return true;
-    });
-    if (!spent) return null;
+    if (tokenState().raw < reward.price) return null; // another tab spent first
+    var tk = readTokens();
+    var opId = 'spend:' + ticket.id;
+    tk.ops[opId] = { at: iso(t), n: -reward.price, kind: 'spend', why: 'Reward: ' + reward.text, ref: ticket.id };
+    if (!writeTokens(tk)) return null;
     if (!writeTickets([ticket].concat(tickets()))) {
-      // could not save the ticket: give the shards back
-      updateWallet(function (w) {
-        for (var a in ticket.cost) if (isApp(a)) addEvent(w, a, 'adjust', ticket.cost[a], 'Refund: the ticket could not be saved', 'refund', ticket.id);
-        return true;
-      });
+      var back = readTokens();
+      delete back.ops[opId]; // could not save the ticket: the tokens stay his
+      writeTokens(back);
       return null;
     }
     return ticket;
@@ -1418,7 +1993,7 @@
         guessUntil = {};
       }
     },
-    load: load, balance: balance, settings: settings, setSettings: setSettings, getSettings: settings,
+    load: load, balance: function () { var b = balance(); b.tokens = tokenState().balance; return b; }, settings: settings, setSettings: setSettings, getSettings: settings,
     earn: earn, earnRupees: earnRupees, finishUnit: finishUnit, beatBoss: beatBoss, comeback: comeback, secret: secret, answer: answer,
     guessing: guessing, tickActive: tickActive, startTracker: startTracker, todayMinutes: function (app) { return todayMinutes(app); },
     streak: streakOf, adjust: adjust, adjustRupees: adjustRupees,
@@ -1430,6 +2005,10 @@
     names: names, onChange: onChange, dayKey: dayKey, weekStart: weekStart,
     registerApp: registerApp, isNew: function (app) { return isNew(app); },
     MODULE_VERSION: MODULE_VERSION, earnOnce: earnOnce, rupeesOnce: rupeesOnce, releaseBanked: releaseBanked, policy: policy, daily: daily, bankedNow: bankedNow,
+    TOKEN_DEFAULTS: TOKEN_DEFAULTS, tokens: tokens, tokenLedger: tokenLedger, tokenSettings: tokenSettings, makeTokenSettings: makeTokenSettings, priceFor: function (id) { return priceFor(id); },
+    timeToday: timeToday, timeWeek: timeWeek, timeDays: timeDays, timeRange: function (from, to) { return timeRange(from, to); }, timeByDevice: timeByDevice,
+    adjustTokens: adjustTokens, excuseDay: excuseDay, deviceId: function () { return deviceId(false); },
+    _t: { canonTime: canonTime, combinedDay: combinedDay, readTimeLog: readTimeLog, dayAdd: dayAdd, foldOld: foldOld },
     appsInSet: function () { return settings().appsInSet.slice(); },
     _catalog: CATALOG,
   };
@@ -1514,7 +2093,8 @@
       '.fw-goal{display:flex;align-items:center;gap:12px;width:100%;min-height:56px;padding:8px 14px;text-align:left;justify-content:flex-start}',
       '.fw-goal-body{flex:1 1 auto;min-width:0}',
       '.fw-goal-name{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
-      '.fw-counter{border-radius:999px;padding:4px 12px;gap:8px;font-size:15px}',
+      '.fw-counter{border-radius:999px;padding:0 12px;gap:6px;font-size:16px;font-weight:700;min-height:44px;white-space:nowrap}',
+      '.fw-counter .fw-chip-sep{opacity:.45;font-weight:400}.fw-mini-tri{flex:0 0 auto;display:block}',
       '.fw-counter.fw-ready{box-shadow:0 0 0 3px var(--fw-gold)}',
       '.fw-count{display:inline-flex;align-items:center;gap:3px;font-variant-numeric:tabular-nums}',
       '.fw-dot{display:inline-block;width:9px;height:9px;border-radius:50%}',
@@ -1532,7 +2112,42 @@
       '.fw-table th:first-child,.fw-table td:first-child{text-align:left}',
       '@media (max-width:480px){.fw-page{padding:10px 10px 20px}.fw-card{padding:12px}.fw-rw-row{grid-template-columns:56px 1fr 72px}',
       '.fw-rw-row .fw-btn{grid-column:1/-1}.fw-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.fw-shelf .fw-item{width:calc(50% - 6px)}}',
-      '@media (prefers-reduced-motion:reduce){.fw-root *,.fw-root{transition:none!important;animation:none!important;scroll-behavior:auto!important}}'
+      '@media (prefers-reduced-motion:reduce){.fw-root *,.fw-root{transition:none!important;animation:none!important;scroll-behavior:auto!important}}',
+      /* 1.3: today chip + My time today */
+      '.fw-tchip{border-radius:999px;padding:0 12px;gap:6px;font-size:16px;font-weight:700;white-space:nowrap;min-height:44px}',
+      '@media (max-width:420px){.fw-tchip,.fw-counter{padding:0 8px;gap:3px;letter-spacing:-.01em;min-width:0;font-weight:600}.fw-mini-tri{width:20px;height:20px}}',
+      '@media (max-width:359px){.fw-tchip .fw-unit{display:none}}',
+      '.fw-tchip .fw-chip-sep{opacity:.45;font-weight:400}',
+      '.fw-overlay{position:fixed;inset:0;z-index:2147483000;background:rgba(10,20,14,.45);display:flex;align-items:flex-start;justify-content:center;overflow:auto;padding:24px 12px}',
+      '.fw-sheet{background:var(--fw-bg);color:var(--fw-ink);border-radius:20px;max-width:560px;width:100%;box-shadow:0 18px 48px rgba(0,0,0,.35);padding:18px 18px 22px;position:relative}',
+      '.fw-sheet .fw-close{position:absolute;top:12px;right:12px}',
+      '.fw-time h2{font-size:24px;margin:0 0 12px}',
+      '.fw-tbar{display:grid;grid-template-columns:30px minmax(86px,auto) 1fr 64px;align-items:center;gap:10px;margin:10px 0;font-size:18px}',
+      '.fw-tbar .fw-ticon{font-size:24px;text-align:center}',
+      '.fw-tbar .fw-track{height:18px;border-radius:999px;background:var(--fw-line);overflow:hidden}',
+      '.fw-tbar .fw-fill{display:block;height:100%;border-radius:999px}',
+      '.fw-tbar .fw-tmin{text-align:right;font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap}',
+      '.fw-tsum{display:flex;flex-wrap:wrap;gap:10px;margin:14px 0 6px}',
+      '.fw-tbox{flex:1 1 140px;background:var(--fw-card);border:1px solid var(--fw-line);border-radius:14px;padding:10px 12px;text-align:center}',
+      '.fw-tbox b{display:block;font-size:30px;line-height:1.15;font-variant-numeric:tabular-nums}',
+      '.fw-tbox span{font-size:15px;color:var(--fw-muted)}',
+      '.fw-next{font-size:19px;font-weight:700;text-align:center;margin:10px 0 4px}',
+      '.fw-rule{font-size:17px;text-align:center;margin:12px 0 0;padding:10px;border-radius:12px;background:var(--fw-card);border:1px dashed var(--fw-line)}',
+      '.fw-week{display:grid;grid-template-columns:repeat(7,1fr);gap:6px;align-items:end;height:120px;margin:8px 0 4px}',
+      '.fw-wday{display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%;font-size:13px;gap:3px}',
+      '.fw-wbar{width:70%;min-height:3px;border-radius:6px 6px 2px 2px;background:var(--fw-accent);opacity:.85}',
+      '.fw-wday.fw-today-d .fw-wbar{opacity:1;box-shadow:0 0 0 2px var(--fw-gold)}',
+      '.fw-wday b{font-variant-numeric:tabular-nums}',
+      '.fw-tokens-card{display:flex;align-items:center;gap:14px;flex-wrap:wrap}',
+      '.fw-dgoal{background:var(--fw-card);border:1px solid var(--fw-line);border-radius:14px;padding:10px 12px;margin:0 0 6px}',
+      '.fw-dgoal-top{display:flex;justify-content:space-between;gap:8px;font-size:19px;flex-wrap:wrap}.fw-dgoal-top span{color:var(--fw-accent);font-weight:700}',
+      '.fw-dgoal-track{height:22px;border-radius:999px;background:var(--fw-line);overflow:hidden;margin:8px 0 6px}',
+      '.fw-dgoal-track span{display:block;height:100%;border-radius:999px;background:linear-gradient(90deg,var(--fw-accent),var(--fw-gold))}',
+      '.fw-dgoal-line{margin:0;font-size:17px;font-weight:700;text-align:center}',
+      '.fw-gentle{margin:8px 0 0;text-align:center;font-size:17px;color:#7a5a12;background:#fff6dd;border-radius:12px;padding:8px 10px}',
+      '.fw-missed{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:6px 0}',
+      '.fw-tokens-card .fw-big-num{font-size:34px}',
+      '@media (max-width:480px){.fw-tbar{grid-template-columns:26px 1fr auto;}.fw-tbar .fw-track{grid-column:1/-1;order:9}.fw-tbox b{font-size:26px}}'
     ].join('\n');
 
     // ---------- helpers ----------
@@ -1594,6 +2209,84 @@
     }
 
     function names(skin) { return FW.names(skin || 'hyrule') || {}; }
+    var APP_EMOJI = { math: '\u2797', language: '\uD83D\uDCAC', code: '\uD83D\uDCBB', music: '\uD83C\uDFB5' };
+    function tokWord(n) { return n === 1 ? 'token' : 'tokens'; }
+    function goalText(m) { return m % 60 === 0 ? (m / 60) + (m === 60 ? ' hour' : ' hours') : m + ' minutes'; }
+    /** "1 hour of learning = 6 🪙 = 1 reward" */
+    function goalLine(td) { return goalText(td.goal) + ' of learning = ' + td.tokensAtGoal + ' \uD83E\uDE99' + (td.tokensAtGoal >= td.ticketPrice && td.ticketPrice > 0 ? ' = ' + Math.floor(td.tokensAtGoal / td.ticketPrice) + (Math.floor(td.tokensAtGoal / td.ticketPrice) === 1 ? ' reward' : ' rewards') : ''); }
+    /** "Every 10 minutes = 1 🪙 (up to 6 a day). Under 20 minutes in a day: −2 🪙." */
+    function ruleLine(td) { return 'Every ' + td.perMinutes + ' minutes = 1 \uD83E\uDE99' + (td.dailyMax > 0 ? ' (up to ' + td.dailyMax + ' a day).' : '.') + (td.missedRule ? ' Under ' + td.missedGoal + ' minutes in a day: \u2212' + td.missedTake + ' \uD83E\uDE99.' : ''); }
+    function minText(m) { return m + ' min'; }
+    /** "My time today" (the panel the chip opens; also mountable on a page). */
+    function timeTodayNodes(o) {
+      var td = FW.timeToday();
+      var wk = FW.timeWeek(0);
+      var maxApp = 1;
+      FW.APPS.forEach(function (a) { maxApp = Math.max(maxApp, td.apps[a] || 0); });
+      var scale = Math.max(maxApp, td.perMinutes * 3);
+      var bars = FW.APPS.map(function (a) {
+        var m = td.apps[a] || 0;
+        return h('div', { 'class': 'fw-tbar', 'data-app': a }, [
+          h('span', { 'class': 'fw-ticon', 'aria-hidden': 'true', text: APP_EMOJI[a] || '\u2B50' }),
+          h('b', { text: appName(a) }),
+          h('span', { 'class': 'fw-track', role: 'img', 'aria-label': appName(a) + ': ' + minText(m) }, [h('span', { 'class': 'fw-fill', style: 'width:' + Math.min(100, Math.round((m / scale) * 100)) + '%;background:' + (info(a).color || '#888') })]),
+          h('span', { 'class': 'fw-tmin', text: minText(m) })
+        ]);
+      });
+      var maxDay = 1;
+      wk.days.forEach(function (d) { maxDay = Math.max(maxDay, d.minutes); });
+      var DN = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+      var week = h('div', { 'class': 'fw-week', role: 'img', 'aria-label': 'This week: ' + wk.days.map(function (d, i) { return DN[i] + ' ' + d.minutes + ' min'; }).join(', ') }, wk.days.map(function (d, i) {
+        return h('div', { 'class': 'fw-wday' + (d.day === td.day ? ' fw-today-d' : '') }, [
+          h('b', { text: d.minutes ? String(d.minutes) : '' }),
+          h('span', { 'class': 'fw-wbar', style: 'height:' + Math.max(3, Math.round((d.minutes / maxDay) * 80)) + 'px' }),
+          h('span', { text: DN[i] })
+        ]);
+      }));
+      var next = td.capped ? (td.dailyMax > 0 ? 'Today\u2019s max reached: ' + td.dailyMax + ' ' + tokWord(td.dailyMax) + '. Great work!' : '') : 'Next token in ' + td.nextIn + ' min';
+      var gpct = Math.min(100, Math.round((td.minutes / Math.max(1, td.goal)) * 100));
+      return [
+        h('h2', { 'class': 'fw-h2', text: 'My time today' }),
+        h('div', { 'class': 'fw-dgoal' }, [
+          h('div', { 'class': 'fw-dgoal-top' }, [h('b', { text: 'Today ' + td.minutes + ' / ' + td.goal + ' min' }), td.minutes >= td.goal ? h('span', { text: '\u2714 Goal reached!' }) : null]),
+          h('div', { 'class': 'fw-dgoal-track', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': String(td.goal), 'aria-valuenow': String(Math.min(td.minutes, td.goal)), 'aria-label': 'Daily goal' }, [h('span', { style: 'width:' + gpct + '%' })]),
+          h('p', { 'class': 'fw-dgoal-line', text: goalLine(td) })
+        ]),
+        h('div', null, bars),
+        h('div', { 'class': 'fw-tsum' }, [
+          h('div', { 'class': 'fw-tbox' }, [h('b', { text: String(td.minutes) }), h('span', { text: 'minutes today' })]),
+          h('div', { 'class': 'fw-tbox' }, [h('b', { text: '\uD83E\uDE99 ' + td.tokens }), h('span', { text: tokWord(td.tokens) + ' today' })]),
+          h('div', { 'class': 'fw-tbox' }, [h('b', { text: '\uD83E\uDE99 ' + td.balance }), h('span', { text: tokWord(td.balance) + ' saved' })])
+        ]),
+        next ? h('p', { 'class': 'fw-next', text: next }) : null,
+        td.atRisk ? h('p', { 'class': 'fw-gentle', text: 'Learn ' + td.missedGoal + ' min today to keep your \uD83E\uDE99' }) : null,
+        h('h2', { 'class': 'fw-h2', style: 'margin-top:14px;font-size:19px', text: 'This week: ' + wk.minutes + ' min \u00b7 \uD83E\uDE99 ' + wk.tokens }),
+        week,
+        h('p', { 'class': 'fw-rule', text: ruleLine(td) })
+      ];
+    }
+    function openTimeSheet(o) {
+      injectCSS();
+      var prev = document.activeElement;
+      var ov = h('div', { 'class': 'fw-root fw-overlay', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'My time today' });
+      var sheet = h('div', { 'class': 'fw-sheet fw-time' });
+      ov.appendChild(sheet);
+      var inner = h('div');
+      var close = btn('Close', function () { done(); }, { cls: 'fw-close', key: 'time-close' });
+      sheet.appendChild(close);
+      sheet.appendChild(inner);
+      function draw() { while (inner.firstChild) inner.removeChild(inner.firstChild); add(inner, timeTodayNodes(o)); }
+      draw();
+      var off = FW.onChange(draw);
+      var iv = setInterval(draw, 15000);
+      function key(e) { if (e.key === 'Escape') done(); }
+      function done() { clearInterval(iv); if (typeof off === 'function') off(); document.removeEventListener('keydown', key, true); if (ov.parentNode) ov.parentNode.removeChild(ov); try { if (prev && prev.focus) prev.focus(); } catch (e) {} }
+      ov.addEventListener('click', function (e) { if (e.target === ov) done(); });
+      document.addEventListener('keydown', key, true);
+      document.body.appendChild(ov);
+      try { close.focus(); } catch (e) {}
+      return { close: done, root: ov };
+    }
     function info(app) { return (FW.APP_INFO && FW.APP_INFO[app]) || { name: app, color: '#888' }; }
     function appName(app) { return app && FW.APP_INFO && FW.APP_INFO[app] ? FW.APP_INFO[app].name : app ? 'All apps' : '\u2014'; }
     function shardName(n, app) { return (n.shard && n.shard[app]) || app; }
@@ -1665,22 +2358,25 @@
       var b = FW.balance() || {};
       var st = FW.settings() || {};
       var apps = inSet();
+      var T = b.triforces || 0; // full sets so far: each one is +6 tokens (1.3), so show the progress to the next one
+      var plus = ' \u2192 +' + ((FW.tokenSettings && FW.tokenSettings().triforceTokens) || 0) + ' \uD83E\uDE99';
       var fr = {}, parts = [];
       if (st.mode === 'any') {
         var total = 0;
         apps.forEach(function (a) { total += Number(b[a]) || 0; });
         var cost = Math.max(1, Number(st.anyCost) || 1);
-        var f = Math.min(total, cost) / cost;
+        var left = Math.max(0, total - T * cost);
+        var f = Math.min(left, cost) / cost;
         apps.forEach(function (a) { fr[a] = f; });
-        return { fr: fr, apps: apps, label: total + '/' + cost + ' \u2192 1 ' + (n.triforceShort || triWord(n, 1)), any: true, total: total, cost: cost, b: b };
+        return { fr: fr, apps: apps, label: left + '/' + cost + plus, any: true, total: left, cost: cost, b: b, sets: T };
       }
       apps.forEach(function (a) {
         var need = Math.max(0, Number(st.perApp && st.perApp[a]) || 0);
-        var have = Number(b[a]) || 0;
+        var have = Math.max(0, (Number(b[a]) || 0) - T * need);
         fr[a] = need > 0 ? Math.min(have, need) / need : 1;
-        parts.push(shardName(n, a) + ' ' + (need > 0 ? have + '/' + need : '\u2713'));
+        parts.push(shardName(n, a) + ' ' + (need > 0 ? Math.min(have, need) + '/' + need : '\u2713'));
       });
-      return { fr: fr, apps: apps, label: parts.join(' \u00B7 '), any: false, b: b };
+      return { fr: fr, apps: apps, label: parts.join(' \u00B7 ') + plus, any: false, b: b, sets: T };
     }
 
     // The "full set": triangle apps form the Triforce, note apps add an ocarina note beside it.
@@ -1757,6 +2453,7 @@
     }
     function missingText(n, c) {
       var m = (c && c.missing) || {};
+      if (m.tokens != null) return 'You need ' + m.tokens + ' more ' + tokWord(m.tokens) + '.';
       if (m.any != null) return m.any + ' more to go.';
       var parts = [];
       FW.APPS.forEach(function (a) { if (m[a] > 0) parts.push(m[a] + (parts.length ? ' ' : ' more ') + shardName(n, a)); });
@@ -1773,7 +2470,7 @@
       for (var i = 0; i < checks.length; i++) if (checks[i].c.ok) return { ok: true, line: '', r: r, checks: checks };
       for (i = 0; i < checks.length; i++) if (checks[i].c.why === 'cap') return { ok: false, line: 'That is all for this week. New rewards next week!', r: r, checks: checks };
       for (i = 0; i < checks.length; i++) if (checks[i].c.why === 'off') return { ok: false, line: 'Rewards are resting right now.', r: r, checks: checks };
-      var cheapest = checks.slice().sort(function (x, y) { return (x.rw.cost || 1) - (y.rw.cost || 1); })[0];
+      var cheapest = checks.slice().sort(function (x, y) { return (x.rw.price || x.rw.cost || 1) - (y.rw.price || y.rw.cost || 1); })[0];
       return { ok: false, line: (missingTotal(cheapest.c) <= 3 ? 'Almost there! ' : 'Keep going! ') + missingText(n, cheapest.c), r: r, checks: checks };
     }
 
@@ -1858,7 +2555,7 @@
           h('h2', { 'class': 'fw-h2', text: n.claim || 'Claim a reward' }),
           h('div', { 'class': 'fw-reward-list' }, (r.list || []).map(function (rw) {
             var c = FW.canClaim(rw.id) || {};
-            var cost = rw.cost || 1;
+            var cost = rw.price || 6;
             return h('button', {
               type: 'button', 'class': 'fw-btn fw-reward', disabled: !c.ok, key: 'rw-' + rw.id, 'data-reward': rw.id,
               onclick: function () {
@@ -1869,7 +2566,7 @@
             }, [
               h('span', { 'class': 'fw-ticket-emoji', 'aria-hidden': 'true', text: rw.emoji || '\uD83C\uDF81' }),
               h('span', { text: rw.text }),
-              h('span', { 'class': 'fw-muted fw-small', text: cost + ' ' + triWord(n, cost) + (c.ok ? '' : c.why === 'short' ? ' \u00B7 ' + missingText(n, c) : '') })
+              h('span', { 'class': 'fw-muted fw-small', text: '\uD83E\uDE99 ' + cost + ' ' + tokWord(cost) + (c.ok ? '' : c.why === 'short' ? ' \u00B7 ' + missingText(n, c) : '') })
             ]);
           })),
           st.msg ? h('p', { 'class': 'fw-line', text: st.msg }) : null
@@ -1931,16 +2628,24 @@
         ]));
         // Today
         var td = FW.today() || {};
+        var tmin = (FW.timeToday() || {}).apps || {}; // 1.3: the same minutes as the today chip (all his laptops)
         out.push(h('section', { 'class': 'fw-card' }, [
           h('h2', { 'class': 'fw-h2', text: 'Today' }),
           h('div', { 'class': 'fw-today' }, FW.APPS.map(function (a) {
             var d = td[a] || {};
             return h('div', { 'class': 'fw-today-col', style: 'border-top-color:' + info(a).color }, [
               h('b', { text: appName(a) }),
-              h('div', { text: (d.minutes || 0) + ' min' }),
+              h('div', { text: (tmin[a] != null ? tmin[a] : d.minutes || 0) + ' min' }),
               h('div', { text: (d.shards || 0) + ' ' + shardName(n, a) })
             ]);
           }))
+        ]));
+        // Tokens (1.3)
+        var tt = FW.timeToday();
+        out.push(h('section', { 'class': 'fw-card fw-tokens-card', 'data-tokens': String(tt.balance) }, [
+          h('span', { 'class': 'fw-big-num', text: '\uD83E\uDE99 ' + tt.balance }),
+          h('div', null, [h('b', { text: tokWord(tt.balance) + ' saved' }), h('div', { 'class': 'fw-small', text: 'Today ' + tt.minutes + '/' + tt.goal + ' min \u00b7 \uD83E\uDE99 ' + tt.tokens + ' today' }), h('div', { 'class': 'fw-muted fw-small', text: ruleLine(tt) }), tt.atRisk ? h('div', { 'class': 'fw-gentle fw-small', text: 'Learn ' + tt.missedGoal + ' min today to keep your \uD83E\uDE99' }) : null]),
+          btn('My time today', function () { openTimeSheet({ app: app, skin: skin }); }, { key: 'open-time' })
         ]));
         // Claim
         var cs = claimState(n);
@@ -2155,7 +2860,7 @@
       function rewardsDraft() {
         if (!st.rd) {
           var r0 = FW.rewards() || {};
-          st.rd = { list: (r0.list || []).map(function (r) { return { id: r.id, emoji: r.emoji || '', text: r.text || '', cost: r.cost || 1 }; }) };
+          st.rd = { list: (r0.list || []).map(function (r) { return { id: r.id, emoji: r.emoji || '', text: r.text || '', cost: r.cost || 1, price: r.price || 6 }; }) };
         }
         return st.rd;
       }
@@ -2234,21 +2939,20 @@
             return h('div', { 'class': 'fw-rw-row', 'data-row': String(i) }, [
               h('input', { 'class': 'fw-input', 'aria-label': 'Emoji', maxlength: 8, value: r.emoji, key: 'rw-emoji-' + i, oninput: function (e) { r.emoji = e.target.value; } }),
               h('input', { 'class': 'fw-input', 'aria-label': 'Reward', placeholder: 'Reward', maxlength: 80, value: r.text, key: 'rw-text-' + i, oninput: function (e) { r.text = e.target.value; } }),
-              h('select', { 'class': 'fw-input', 'aria-label': 'Cost in ' + triWord(n, 2), key: 'rw-cost-' + i, onchange: function (e) { r.cost = clampInt(e.target.value, 1, 5, 1); } },
-                [1, 2, 3, 4, 5].map(function (c) { return h('option', { value: String(c), selected: c === r.cost }, c + ' \u25B2'); })),
+              h('input', { 'class': 'fw-input', type: 'number', min: '1', max: '100', 'aria-label': 'Price in tokens', value: String(r.price || 6), key: 'rw-price-' + i, oninput: function (e) { r.price = clampInt(e.target.value, 1, 100, 6); } }),
               btn('Remove', function () { d.list.splice(i, 1); base.update(); }, { key: 'rw-del-' + i })
             ]);
           }),
-          h('p', { 'class': 'fw-muted fw-small', text: 'Cost is in ' + triWord(n, 2) + ' (\u25B2). Up to 8 rewards.' }),
+          h('p', { 'class': 'fw-muted fw-small', text: 'Price is in tokens (\uD83E\uDE99): every 10 minutes of learning = 1 token (up to 6 a day); a full ' + (n.triforce || 'Triforce') + ' = 6. Up to 8 rewards.' }),
           h('div', { 'class': 'fw-row' }, [
             btn('Add a reward', function () {
-              d.list.push({ id: 'r' + Date.now().toString(36) + Math.floor(Math.random() * 1e4).toString(36), emoji: '\uD83C\uDF81', text: '', cost: 1 });
+              d.list.push({ id: 'r' + Date.now().toString(36) + Math.floor(Math.random() * 1e4).toString(36), emoji: '\uD83C\uDF81', text: '', cost: 1, price: 6 });
               base.update();
             }, { disabled: d.list.length >= 8, key: 'rw-add' }),
             btn('Save rewards', function () {
               var cur = FW.rewards() || {};
               var list = d.list.filter(function (r) { return String(r.text).trim(); }).slice(0, 8).map(function (r) {
-                return { id: r.id, emoji: String(r.emoji).trim() || '\uD83C\uDF81', text: String(r.text).trim(), cost: clampInt(r.cost, 1, 5, 1) };
+                return { id: r.id, emoji: String(r.emoji).trim() || '\uD83C\uDF81', text: String(r.text).trim(), cost: clampInt(Math.ceil((r.price || 6) / 6), 1, 5, 1), price: clampInt(r.price, 1, 100, 6) };
               });
               FW.saveRewards({ enabled: !!cur.enabled, weeklyCap: cur.weeklyCap, list: list });
               st.msg.rewards = 'Saved.';
@@ -2321,7 +3025,7 @@
             h('label', { 'class': 'fw-field' }, ['What',
               h('select', { 'class': 'fw-input', key: 'adj-app', name: 'adj-app', onchange: function (e) { a.app = e.target.value; } },
                 FW.APPS.map(function (x) { return h('option', { value: x, selected: a.app === x }, appName(x) + ' \u00B7 ' + shardName(n, x)); })
-                  .concat([h('option', { value: 'rupees', selected: a.app === 'rupees' }, n.rupees ? n.rupees.charAt(0).toUpperCase() + n.rupees.slice(1) : 'Rupees')]))
+                  .concat([h('option', { value: 'rupees', selected: a.app === 'rupees' }, n.rupees ? n.rupees.charAt(0).toUpperCase() + n.rupees.slice(1) : 'Rupees'), h('option', { value: 'tokens', selected: a.app === 'tokens' }, 'Tokens \uD83E\uDE99')]))
             ]),
             numField('Amount', a, 'amount', -20, 20, 'adj-amount'),
             h('label', { 'class': 'fw-field' }, ['Reason (required)',
@@ -2343,13 +3047,33 @@
         ]);
       }
 
+      // 1.3: missed days (last 14) with "Excuse" (sick, travel); the PIN already guards this corner
+      function secMissed() {
+        var tkn = FW.tokens();
+        var since = FW.timeDays(14)[0].day;
+        var miss = tkn.lines.filter(function (l) { return (l.kind === 'missed' || l.kind === 'excuse') && l.day >= since; });
+        var td = FW.timeToday();
+        return h('section', { 'class': 'fw-card', 'data-sec': 'missed' }, [
+          h('h2', { 'class': 'fw-h2', text: 'Tokens \u00B7 missed days' }),
+          h('p', { 'class': 'fw-small', text: '\uD83E\uDE99 ' + tkn.balance + ' saved. Every ' + td.perMinutes + ' minutes = 1 \uD83E\uDE99 (up to ' + td.dailyMax + ' a day).' + (td.missedRule ? ' Under ' + td.missedGoal + ' minutes in a day: \u2212' + td.missedTake + ' \uD83E\uDE99 (never below 0).' : ' The missed-day rule is off.') }),
+          miss.length ? h('div', null, miss.map(function (l) {
+            return h('div', { 'class': 'fw-missed', 'data-day': l.day }, [
+              h('b', { text: l.day }),
+              h('span', { 'class': 'fw-muted', text: l.why + (l.kind === 'missed' ? ' \u00B7 ' + l.n + ' \uD83E\uDE99' : '') }),
+              l.kind === 'missed' ? btn('Excuse this day', function () { FW.excuseDay(l.day, 'Excused by a grown-up'); st.msg.missed = { ok: true, text: 'Excused ' + l.day + '.' }; base.update(); }, { key: 'excuse-' + l.day }) : h('span', { 'class': 'fw-ok', text: '\u2714 Excused' })
+            ]);
+          })) : h('p', { 'class': 'fw-muted', text: 'No missed days in the last 2 weeks.' }),
+          st.msg.missed ? h('p', { 'class': st.msg.missed.ok ? 'fw-ok' : 'fw-err', role: 'status', text: st.msg.missed.text }) : null
+        ]);
+      }
+
       function render() {
         var n = names(skin);
         var appList = FW.APPS.map(appName);
         var shared = appList.length > 1 ? appList.slice(0, -1).join(', ') + ' and ' + appList[appList.length - 1] : appList.join('');
         return h('div', { 'class': 'fw-page fw-page-wide fw-parent' }, [
           h('h2', { 'class': 'fw-h2', text: 'Parent corner \u203A Rewards' }),
-          secSettings(n), secRewards(n), secLedger(), secWeekly(), secTickets(), secAdjust(n),
+          secSettings(n), secRewards(n), secMissed(), secLedger(), secWeekly(), secTickets(), secAdjust(n),
           h('p', { 'class': 'fw-muted fw-small fw-shared-note', text: 'Shared by ' + shared + ' on this browser.' })
         ]);
       }
@@ -2403,17 +3127,23 @@
         var ts = triState(n);
         var b = ts.b;
         var ready = claimState(n).ok;
+        // 1.3: one compact chip: a mini Triforce filled to his progress toward the next full set, then his rupees
+        // (per-app shards stay inside the wallet; the today chip shows minutes and tokens)
+        var frac = 0;
+        ts.apps.forEach(function (a) { frac += Math.max(0, Math.min(1, ts.fr[a] || 0)); });
+        frac = ts.apps.length ? frac / ts.apps.length : 0;
         var label = ts.apps.map(function (a) { return shardName(n, a) + ' ' + (b[a] || 0); }).join(', ') +
-          ', ' + (b.rupees || 0) + ' ' + rupeeWord(n, b.rupees) + (ready ? '. ' + (n.claim || 'Claim a reward') + ' is ready.' : '');
-        var mini = triforceSVG(ts.fr, uid, '', null, ts.apps);
-        var mw = Number(mini.getAttribute('data-w')) || 100;
-        mini.setAttribute('width', String(Math.round(mw * 0.21)));
-        mini.setAttribute('height', '18');
-        var kids = [mini];
-        ts.apps.forEach(function (a) {
-          kids.push(h('span', { 'class': 'fw-count', 'data-app': a }, [h('span', { 'class': 'fw-dot', style: 'background:' + info(a).color }), String(b[a] || 0)]));
-        });
-        kids.push(h('span', { 'class': 'fw-count', 'data-app': 'rupees' }, [rupeeIcon(14), String(b.rupees || 0)]));
+          ', ' + (b.rupees || 0) + ' ' + rupeeWord(n, b.rupees) + '. Next ' + (n.triforce || 'Triforce') + ': ' + Math.round(frac * 100) + '%.' +
+          (ready ? ' ' + (n.claim || 'Claim a reward') + ' is ready.' : '');
+        var cid = uid + '-mt';
+        var y = 22 - frac * 20;
+        var mini = s('svg', { viewBox: '0 0 24 24', width: '22', height: '22', 'class': 'fw-mini-tri', 'aria-hidden': 'true', focusable: 'false', 'data-frac': String(Math.round(frac * 100)) }, [
+          s('defs', {}, [s('clipPath', { id: cid }, [s('rect', { x: 0, y: y, width: 24, height: 24 })])]),
+          s('polygon', { points: '12,2 2,22 22,22', fill: '#e7b53c', 'fill-opacity': '.2', stroke: '#8a6a12', 'stroke-width': '1.6', 'stroke-linejoin': 'round' }),
+          frac > 0 ? s('polygon', { points: '12,2 2,22 22,22', fill: '#e7b53c', 'clip-path': 'url(#' + cid + ')' }) : null,
+          frac > 0 ? s('polygon', { points: '12,2 2,22 22,22', fill: 'none', stroke: '#8a6a12', 'stroke-width': '1.6', 'stroke-linejoin': 'round' }) : null
+        ]);
+        var kids = [mini, h('span', { 'class': 'fw-chip-sep', 'aria-hidden': 'true', text: '\u00b7' }), h('span', { 'class': 'fw-count', 'data-app': 'rupees', text: '\uD83D\uDC8E ' + (b.rupees || 0) })];
         return h('button', {
           type: 'button', 'class': 'fw-btn fw-counter' + (ready ? ' fw-ready' : ''), 'aria-label': label, title: label, key: 'counter',
           onclick: typeof o.onOpen === 'function' ? function () { o.onOpen(); } : null
@@ -2423,6 +3153,30 @@
       base.root.style.display = 'inline-block';
       return { update: base.update, destroy: base.destroy };
     };
+
+    // ---------- 1.3: the today chip (top bar) and "My time today" ----------
+    FW.mountTodayChip = function (el, o) {
+      o = o || {};
+      function render() {
+        var td = FW.timeToday();
+        var label = 'Today: ' + td.minutes + ' of ' + td.goal + ' minutes of learning, ' + td.tokens + ' ' + tokWord(td.tokens) + '. Tap for My time today.';
+        return h('button', {
+          type: 'button', 'class': 'fw-btn fw-tchip', 'aria-label': label, title: label, key: 'chip', 'data-min': String(td.minutes), 'data-tok': String(td.tokens),
+          onclick: function () { if (typeof o.onOpen === 'function') o.onOpen(); else openTimeSheet(o); }
+        }, [h('span', null, ['\u23F1 ' + td.minutes + '/' + td.goal, h('span', { 'class': 'fw-unit', text: ' min' })]), h('span', { 'class': 'fw-chip-sep', text: '\u00b7' }), h('span', { text: '\uD83E\uDE99 ' + td.tokens })]);
+      }
+      var base = makeMount(el, render, { cls: 'fw-inline' });
+      base.root.style.display = 'inline-block';
+      var iv = setInterval(base.update, 15000); // the minutes grow while he learns (and other laptops sync)
+      return { update: base.update, destroy: function () { clearInterval(iv); base.destroy(); }, open: function () { return openTimeSheet(o); } };
+    };
+    FW.mountTimeToday = function (el, o) {
+      o = o || {};
+      var base = makeMount(el, function () { return h('div', { 'class': 'fw-page fw-time' }, timeTodayNodes(o)); });
+      var iv = setInterval(base.update, 15000);
+      return { update: base.update, destroy: function () { clearInterval(iv); base.destroy(); } };
+    };
+    FW.openTimeToday = function (o) { return openTimeSheet(o || {}); };
 
     // ---------- 6. Equipped items ----------
     FW.applyEquipped = function (handlers) {

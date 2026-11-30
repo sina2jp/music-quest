@@ -1,5 +1,5 @@
 /*!
- * family-sync.js 1.1.0 - Family Sync for Math Arena, Language Quest, Code Quest, Music Quest and the Family Hub.
+ * family-sync.js 1.2.0 - Family Sync for Math Arena, Language Quest, Code Quest, Music Quest and the Family Hub.
  * Copy this file UNCHANGED into every app (same origin, same localStorage), like family-wallet.js. Vanilla JS, no deps.
  *
  * WHAT IT DOES
@@ -41,7 +41,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : typeof self !== 'undefined' ? self : this, function (root) {
   'use strict';
   function make() {
-    var VERSION = '1.1.0';
+    var VERSION = '1.2.0';
     var K = {
       config: 'familyApps.sync.v1', state: 'familyApps.sync.state.v1', mirror: 'familyApps.sync.mirror.v1',
       backup: 'familyApps.sync.backup.v1', lease: 'familyApps.sync.lease.v1',
@@ -50,6 +50,7 @@
       wallet: 'familyApps.wallet.v1', walletTime: 'familyApps.walletTime.v1', tickets: 'familyApps.tickets.v1',
       inventory: 'familyApps.inventory.v1', requestsDone: 'familyApps.requestsDone.v1', skin: 'hyruleKit.skin',
       health: 'familyApps.syncHealth.v1', devices: 'familyApps.devices.v1',
+      time: 'familyApps.time.v1', tokenOps: 'familyApps.tokens.v1', device: 'familyApps.device.v1', lease2: 'familyApps.timeLease.v1', tokenReq: 'familyApps.tokenRequests.v1',
     };
     var APPS = ['math', 'language', 'code', 'music'];
     var LOOKS = { hyrule: 1, grove: 1 };
@@ -177,6 +178,12 @@
     rule(K.aiKey, 'grownup', 'family', { codec: 'aes' });
     [K.wallet, K.walletTime, K.tickets, K.inventory, K.requestsDone].forEach(function (k) { rule(k, 'kid', 'family'); });
     rule(K.health, 'kid', 'family:health');
+    // 1.2 (family-wallet 1.3): learning seconds per device x day x app, and the token operations
+    rule(K.time, 'kid', 'family');
+    rule(K.tokenOps, 'kid', 'family');
+    rule(K.tokenReq, 'grownup', 'family'); // token adjustments + excused days from the Hub (a key older tabs never read)
+    rule(K.device, 'local', 'family:local');
+    rule(K.lease2, 'local', 'family:local');
     APPS.forEach(function (a) { rule(summaryKey(a), 'kid', 'family:summary'); });
     // The four apps' own keys (same lists as INTEGRATION.md); an app's register() call can extend them.
     var BUILTIN = {
@@ -626,7 +633,62 @@
       [parse(Ls), parse(Cs)].forEach(function (o) { each(o && o.entries, function (e) { if (e && e.id) by[e.id] = e; }); });
       return backupJSON(keysOf(by).map(function (k) { return by[k]; }));
     }
+    var APP_RANK = { math: 0, language: 1, code: 2, music: 3 };
+    function appOrder(a, b) { var ia = a in APP_RANK ? APP_RANK[a] : 99, ib = b in APP_RANK ? APP_RANK[b] : 99; return ia - ib || (a < b ? -1 : a > b ? 1 : 0); }
+    /** familyApps.time.v1: each device grows only its own counters, so the merge is max per device x day x app (nothing
+     *  doubles, nothing is lost); folded old days (one total per day) take the max and replace that day's device rows.
+     *  The output is canonical (sorted keys), exactly like family-wallet.js writes it, so equal data = equal text. */
+    function mergeTimeLog(Ls, Cs) {
+      var a = parse(Ls), c = parse(Cs);
+      if (!a || typeof a !== 'object') return Cs;
+      if (!c || typeof c !== 'object') return Ls;
+      var old = {}, dev = {};
+      [a, c].forEach(function (o) { for (var d in o.old || {}) { var v = Math.round(Number(o.old[d]) || 0); if (v > (old[d] || 0)) old[d] = v; } });
+      [a, c].forEach(function (o) {
+        for (var id in o.devices || {}) {
+          var src = o.devices[id];
+          if (!src || typeof src !== 'object' || !src.days) continue;
+          var dst = dev[id] || (dev[id] = { days: {}, at: '' });
+          for (var day in src.days) {
+            if (old[day] != null) continue;
+            var sd = src.days[day] || {}, dd = dst.days[day] || (dst.days[day] = {});
+            for (var app in sd) { var v = Math.round(Number(sd[app]) || 0); if (v > (dd[app] || 0)) dd[app] = v; }
+          }
+          if (src.at && String(src.at) > dst.at) dst.at = String(src.at);
+        }
+      });
+      var out = { v: 1, devices: {}, old: {} };
+      keysOf(dev).sort().forEach(function (id) {
+        var days = {};
+        keysOf(dev[id].days).sort().forEach(function (d) {
+          var x = dev[id].days[d], o = {};
+          keysOf(x).sort(appOrder).forEach(function (ap) { if (x[ap] > 0) o[ap] = x[ap]; });
+          if (keysOf(o).length) days[d] = o;
+        });
+        var dvo = { days: days };
+        if (dev[id].at) dvo.at = dev[id].at;
+        out.devices[id] = dvo;
+      });
+      keysOf(old).sort().forEach(function (d) { if (old[d] > 0) out.old[d] = old[d]; });
+      return JSON.stringify(out);
+    }
+    /** familyApps.tokens.v1: token operations are immutable and have fixed ids: union by id; start = the earliest. */
+    function mergeTokenOps(Ls, Cs) {
+      var a = parse(Ls), c = parse(Cs);
+      if (!a || typeof a !== 'object') return Cs;
+      if (!c || typeof c !== 'object') return Ls;
+      var ops = {};
+      [c, a].forEach(function (o) { for (var id in o.ops || {}) if (o.ops[id] && typeof o.ops[id] === 'object') ops[id] = o.ops[id]; });
+      var starts = [a.start, c.start].filter(function (x) { return /^\d{4}-\d{2}-\d{2}$/.test(String(x || '')); }).sort();
+      var out = { v: 1 };
+      if (starts.length) out.start = starts[0];
+      out.ops = {};
+      keysOf(ops).sort().forEach(function (id) { out.ops[id] = ops[id]; });
+      return JSON.stringify(out);
+    }
     function mergerFor(k) {
+      if (k === K.time) return mergeTimeLog;
+      if (k === K.tokenOps) return mergeTokenOps;
       if (k === K.wallet) return mergeWallet;
       if (k === K.tickets) return mergeTickets;
       if (k === K.inventory) return mergeInventory;
@@ -918,7 +980,7 @@
         if (mir && (mirDirty || devices)) { if (devices) mir.devices = devices; mir.at = iso(); writeJSON(K.mirror, mir); if (devices && !mirDirty) changed.push('devices'); }
         if (changed.length) {
           dispatch(changed, source);
-          if (cfg.role === 'kid' && (changed.indexOf(K.walletAdjust) >= 0 || changed.indexOf(K.ticketApprovals) >= 0 || changed.indexOf(K.rewards) >= 0)) later(function () { applyParentRequests(); }, 0);
+          if (cfg.role === 'kid' && (changed.indexOf(K.walletAdjust) >= 0 || changed.indexOf(K.ticketApprovals) >= 0 || changed.indexOf(K.tokenReq) >= 0 || changed.indexOf(K.rewards) >= 0)) later(function () { applyParentRequests(); }, 0);
         }
         return changed;
       });
@@ -974,9 +1036,27 @@
           var amount = Math.round(Number(r.amount) || 0), reason = String(r.reason || 'From a grown-up').slice(0, 80);
           mark(r.id, 'adjust', null); // first, so a crash can never apply it twice
           var ok = false;
-          try { ok = r.app === 'rupees' ? FW.adjustRupees(amount, reason) : FW.adjust(r.app, amount, reason); } catch (e) {}
-          if (ok) tagRequestEvent(r.id, reason);
+          try {
+            if (r.app === 'tokens') ok = typeof FW.adjustTokens === 'function' ? FW.adjustTokens(amount, reason, r.id) : false;
+            else ok = r.app === 'rupees' ? FW.adjustRupees(amount, reason) : FW.adjust(r.app, amount, reason);
+          } catch (e) {}
+          if (ok && r.app !== 'tokens') tagRequestEvent(r.id, reason);
           done.done[r.id].ok = !!ok; writeJSON(K.requestsDone, done); applied++;
+        });
+        // 1.2: token requests (a key that only 1.2 tabs read, so an older tab can never mark one done without applying it);
+        // each one is an operation with a fixed id in familyApps.tokens.v1, so it counts once on every laptop
+        var treq = readJSON(K.tokenReq);
+        each(treq && treq.requests, function (r) {
+          if (!r || typeof r.id !== 'string' || done.done[r.id]) return;
+          if (typeof FW.adjustTokens !== 'function') return; // a wallet older than 1.3: leave it for an updated tab
+          var reason2 = String(r.reason || 'From a grown-up').slice(0, 80);
+          mark(r.id, 'tokens:' + (r.kind === 'excuse' ? 'excuse' : 'adjust'), null);
+          var ok2 = false;
+          try {
+            if (r.kind === 'excuse') ok2 = typeof FW.excuseDay === 'function' ? FW.excuseDay(String(r.day || ''), reason2, r.id) : false;
+            else ok2 = FW.adjustTokens(Math.round(Number(r.amount) || 0), reason2, r.id);
+          } catch (e) {}
+          done.done[r.id].ok = !!ok2; writeJSON(K.requestsDone, done); applied++;
         });
         each(apr && apr.approvals, function (r) {
           if (!r || typeof r.id !== 'string' || done.done[r.id]) return;
@@ -987,7 +1067,7 @@
         });
         var ids = keysOf(done.done);
         if (ids.length > 400) { ids.sort(function (a, b) { return String(done.done[a].at).localeCompare(String(done.done[b].at)); }).slice(0, ids.length - 400).forEach(function (id) { delete done.done[id]; }); writeJSON(K.requestsDone, done); }
-        if (applied) { later(function () { cycle({ force: true }); }, 50); dispatch([K.requestsDone, K.wallet, K.tickets], 'requests'); }
+        if (applied) { later(function () { cycle({ force: true }); }, 50); dispatch([K.requestsDone, K.wallet, K.tickets, K.tokenOps], 'requests'); }
         return { applied: applied };
       });
     }
@@ -1092,7 +1172,7 @@
     function syncNow() { return cycle({ force: true }); }
 
     // ---------- connect / create / pair ----------
-    function newDeviceId() { return 'd-' + randomId(12); }
+    function newDeviceId() { var d = getRaw(K.device); return d && /^[A-Za-z0-9_-]{3,40}$/.test(d) ? d : 'd-' + randomId(12); } // 1.2: the same id the wallet already used for his learning time
     function parseJoin(s) {
       var m = /(?:^|[#&?])join=([A-Za-z0-9_-]{6,128})\.([A-Za-z0-9_-]{22})(?:\.([A-Za-z0-9_-]+))?/.exec(String(s || ''));
       if (!m) return null;
@@ -1231,6 +1311,22 @@
         a.requests = a.requests.slice(-100); a.updatedAt = iso();
         return setSetting(K.walletAdjust, a) ? id : null;
       }
+      if (kind === 'tokens' || kind === 'excuse') { // 1.2: give/take tokens, or excuse a day (no missed-day penalty)
+        var tr = readJSON(K.tokenReq) || { v: 1, requests: [] };
+        if (!Array.isArray(tr.requests)) tr.requests = [];
+        var item = { id: id, kind: kind === 'excuse' ? 'excuse' : 'adjust', reason: String(data.reason || (kind === 'excuse' ? 'Excused by a grown-up' : 'From a grown-up')).slice(0, 80), at: iso() };
+        if (kind === 'excuse') {
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(String(data.day || ''))) return null;
+          if (tr.requests.some(function (x) { return x.kind === 'excuse' && x.day === data.day; })) return 'dup';
+          item.day = String(data.day);
+        } else {
+          item.amount = Math.round(Number(data.amount) || 0);
+          if (!item.amount) return null;
+        }
+        tr.requests.push(item);
+        tr.requests = tr.requests.slice(-200); tr.updatedAt = iso();
+        return setSetting(K.tokenReq, tr) ? id : null;
+      }
       if (kind === 'approve') {
         var b = readJSON(K.ticketApprovals) || { v: 1, approvals: [] };
         if (!Array.isArray(b.approvals)) b.approvals = [];
@@ -1358,7 +1454,7 @@
       log: function () { if (!loadConfig()) return []; if (!st) loadState(); return (st.log || []).slice(); },
       config: function () { if (!loadConfig()) return null; var c = {}; for (var k in cfg) if (k !== 'secret') c[k] = cfg[k]; return c; },
       rules: function () { var o = {}; for (var k in REG) o[k] = { owner: REG[k].owner, group: REG[k].group, codec: REG[k].codec, keepLocal: REG[k].keepLocal }; return o; },
-      _t: { hashStr: hashStr, keepLocalMerge: keepLocalMerge, stripLocal: stripLocal, decideMerge: decideMerge, score: score, familyKeys: familyKeys, aesEncrypt: aesEncrypt, aesDecrypt: aesDecrypt, pinHash: pinHash, b64u: b64u, unb64u: unb64u, weekOf: weekOf, call: call, cycle: cycle, guard: function () { return guard(); }, GUARD_MS: GUARD_MS, mergeWallet: mergeWallet, mergeTickets: mergeTickets, mergeInventory: mergeInventory, mergeTime: mergeTime, mergeDone: mergeDone, mergeHealth: mergeHealth, mergeBackup: mergeBackup, state: function () { return st; } },
+      _t: { hashStr: hashStr, keepLocalMerge: keepLocalMerge, stripLocal: stripLocal, decideMerge: decideMerge, score: score, familyKeys: familyKeys, aesEncrypt: aesEncrypt, aesDecrypt: aesDecrypt, pinHash: pinHash, b64u: b64u, unb64u: unb64u, weekOf: weekOf, call: call, cycle: cycle, guard: function () { return guard(); }, mergeTimeLog: mergeTimeLog, mergeTokenOps: mergeTokenOps, GUARD_MS: GUARD_MS, mergeWallet: mergeWallet, mergeTickets: mergeTickets, mergeInventory: mergeInventory, mergeTime: mergeTime, mergeDone: mergeDone, mergeHealth: mergeHealth, mergeBackup: mergeBackup, state: function () { return st; } },
       __new: function () { return make(); },
     };
     return FS;

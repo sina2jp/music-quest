@@ -1,7 +1,18 @@
 # Music Quest
 
 A calm, step-by-step music learning web app for a 9-year-old who takes piano lessons and plays the recorder.
-Version 2 ("Clear & Graded") has one simple Home: **Continue** plus three doors.
+Version 2.1 ("Simple & clear") follows the family UI rules shared by all four family apps:
+
+- **Home:** one big **Continue** (today's next step: Today's Practice Plan from the lesson code, then the next Learn
+  step), three doors (**Learn: Read & Count**, **Play Songs**, **My Lessons**) and **More**.
+- **One top bar everywhere:** ← Back · title · ⏱ Today chip (family wallet: today's learning minutes and tokens; tap for
+  "My time today") · wallet · ⚙ grown-ups (PIN).
+- **Every screen:** one main button, at most 5 tappable things besides the top bar, instructions of 12 words or fewer,
+  icons with words, text ≥20 px, buttons ≥48 px. Lists (songs, units, pieces, More) are one uniform list in labelled groups.
+- **More** holds everything else: recorder belts, free play, my songs, composer, ocarina, ukulele, the classic v1 path and
+  practice quest, Check my level, USB piano/microphone setup, sound and look, My time today, Treasure and Market.
+- Nothing was removed: every feature opens in at most 2 taps from Home, and every old screen name still works, also as a
+  link (`index.html#more`, `#songs2`, `#recorder`, …). Progress keys and the lesson-code schema @2 are unchanged.
 
 - **Learn: Read & Count** — short units in the order and words of the Faber Piano Adventures method (staff, clefs,
   grand staff, Guide notes, intervals, ledger lines, sharps/flats/naturals, half and whole steps, the major scale pattern,
@@ -26,7 +37,7 @@ Version 2 ("Clear & Graded") has one simple Home: **Continue** plus three doors.
   a done check and a self-rating.
 - Every version 1 activity still works under Grown-ups → **Extras** ("Classic activities").
 
-Rewards use the shared `family-wallet.js` (1.2, "no farming"): a Learn unit pays once when it is passed (then it is graduated and
+Learning time earns tokens through the shared `family-wallet.js` 1.3 (every 10 minutes of real learning in any family app = 1 🪙, up to 6 a day; the numbers come from the wallet's settings): Learn, rhythm, Play Songs, the practice plan, the Coach and the More activities count; Home, menus, Market and the Parent corner do not; MIDI notes and microphone activity count as input. Other rewards follow the "no farming" rule: a Learn unit pays once when it is passed (then it is graduated and
 locked; a grown-up can unlock review, which pays nothing), each due memory check pays once, song stars pay only when his best
 improves, a finished practice plan pays once a day, and practice minutes earn time shards by the family rule.
 
@@ -86,6 +97,15 @@ The progress key is kept small (recent 60 days in detail, older days as monthly 
 `blob:` scripts, no eval). Tests live in `tests/`.
 
 ## Tests (headless Chromium via playwright-core + @sparticuz/chromium)
+- `node tests/home21.mjs` — v2.1 Home (Continue + 3 doors + More), the shared top bar, Continue with and without a lesson
+  code, each door, the ⚙ PIN, the ⏱ chip, and deep links / old screen names, at 1440×900 and 390×844.
+- `node tests/reach.mjs` — every feature opens in at most 2 real taps from Home (both sizes).
+- `node tests/topbar.mjs` — the shared top bar (← · ⏱ chip · wallet chip · ⚙) fits one row at 390 and 1440 with the busiest
+  chip text: in order, no overlap, taps ≥44 px, chip text ≥16 px; the chips open Treasure and "My time today".
+- `node tests/time13.mjs` — the wallet's Today chip and "My time today"; MIDI notes alone (no keyboard or mouse) keep the
+  minutes counting on a learning screen, and a menu does not count.
+- `MQ_DIST=<dist> node tests/screens.mjs <label>` — screenshots + controls/words metrics of every main screen (used for the
+  before/after table, `tools/compare-screens.mjs`, `tools/sheets.py`).
 - `node tests/v2.mjs both` — v2 at 1440×900 and 390×844: Home (Continue + 3 doors), a full Learn unit with its Check (pays once,
   then locked; a repeat pays 0), the rhythm lane (early/late per note), a graded song through a Web MIDI mock with a wrong note
   and a late note (feedback names the measure and the note), My Lessons + the 5-step plan, pieces, Practice Coach, Extras; the

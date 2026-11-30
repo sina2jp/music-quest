@@ -204,12 +204,6 @@ body{font-family:'Nunito',system-ui,-apple-system,'Segoe UI',sans-serif,'Noto Mu
 
 .timebar{width:100%;max-width:520px;height:14px;border-radius:999px;background:#f1e2bb;margin:4px auto;overflow:hidden}.timefill{display:block;height:100%;width:100%;background:linear-gradient(90deg,#e08a2c,#c8502a);transition:width .1s linear}
 
-.tb-wallet .fw-root{display:inline-block;background:none!important;padding:0!important}
-.tb-wallet .fw-counter{display:inline-flex!important;align-items:center;gap:8px;min-height:52px;width:auto!important;padding:4px 14px 4px 10px!important;border-radius:999px!important;border:3px solid var(--gold)!important;background:linear-gradient(#fffaf0,#efdcb0)!important;font:800 20px/1 'Nunito',sans-serif!important;color:#2a1a0b!important;white-space:nowrap;box-shadow:0 3px 8px rgba(0,0,0,.3);cursor:pointer}
-.tb-wallet .fw-count{display:inline-flex;align-items:center;gap:4px;font-size:20px!important}
-.tb-wallet .fw-dot{width:12px;height:12px;border-radius:50%;display:inline-block}
-.tb-wallet svg{flex:0 0 auto}
-@media (max-width:520px){#topbar{gap:6px;padding:8px}#topbar .tb-back,#topbar .tb-gear{width:52px;height:52px;min-width:52px}.tb-wallet{margin:0 auto}.tb-wallet .fw-counter{gap:5px;padding:4px 9px 4px 7px!important}}
 
 .gearsvg{display:flex;align-items:center;justify-content:center}
 
@@ -365,3 +359,35 @@ ul.fb li .ico.lead{position:absolute;left:14px;top:12px;width:26px;height:26px}
 .acc{font-family:'Noto Music',serif;font-size:1.2em;line-height:0;position:relative;top:-0.32em;margin:0 1px}
 .scorewrap.loopone svg{max-width:760px;margin:0 auto}
 .weekgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px 18px;max-width:760px;margin:8px auto;text-align:left}.weekcol b{display:block;margin-bottom:4px}.wrow{display:flex;justify-content:space-between;gap:10px;font-size:20px;padding:3px 0;border-bottom:1px dashed #e4d3a8}.wt{flex:1}.wrow .st{font-size:20px;color:#5a3a22;background:#efe3c6;border-radius:999px;padding:0 10px}.wrow .st.polishing{background:#dbe8f6}.wrow .st.ready{background:#cfeccb}
+
+/* ===================== v2.1 "Simple & clear" ===================== */
+.glist{display:flex;flex-direction:column;gap:14px;margin:10px auto 4px;max-width:780px;text-align:left}
+.gtitle{font:800 22px/1.2 'Nunito',sans-serif;color:#5a3a22;margin:6px 4px 6px;letter-spacing:.02em}
+.grows{display:flex;flex-direction:column;border:2px solid #e4d3a8;border-radius:16px;overflow:hidden;background:#fffaf0}
+.grow{display:flex;align-items:center;gap:14px;min-height:60px;padding:8px 16px;border:0;border-top:1px solid #efe3c6;background:transparent;font:700 21px/1.2 'Nunito',sans-serif;color:#2a1a0b;text-align:left;cursor:pointer;width:100%}
+.grows .grow:first-child{border-top:0}
+button.grow:hover{background:#fff3d6}button.grow:active{background:#f6e3b4}
+.grow.now{background:#fff3c8;box-shadow:inset 6px 0 0 #e0a92a}
+.grow.static{cursor:default}
+.gicon{width:34px;height:34px;display:flex;align-items:center;justify-content:center;font-size:26px;color:#7a5a2a;flex:none}
+.gtext{flex:1;display:flex;flex-direction:column;min-width:0}
+.glabel{font-weight:800;overflow:hidden;text-overflow:ellipsis}
+.gsub{font-size:20px;font-weight:600;color:#7a6a4c}
+.gbadge{flex:none;font-size:20px;font-weight:800;color:#5a3a22;background:#efe3c6;border-radius:999px;padding:2px 12px;display:inline-flex;align-items:center}
+.gbadge .svgstars{gap:2px}
+.gchev{flex:none;color:#b9a27a;font-size:28px}
+.home21 .btn.more{align-self:center;min-width:200px}
+.tb-today{display:flex;align-items:center}
+.tb-todaychip{display:inline-flex;align-items:center;gap:6px;min-height:52px;padding:4px 14px;border-radius:999px;border:3px solid var(--gold);background:linear-gradient(#eef4fb,#d6e5f5);font:800 20px/1 'Nunito',sans-serif;color:#1f4f86;cursor:pointer;box-shadow:0 3px 8px rgba(0,0,0,.3);white-space:nowrap}
+#topbar .tb-back .tbsvg svg,#topbar .tb-gear svg{display:block;margin:auto}
+.learnlist .actions,.songlist .actions{margin:4px 0 2px}
+.card.more,.card.learnlist,.card.songlist{max-width:860px}
+@media (max-width:520px){.tb-todaychip{padding:4px 9px;min-height:48px}.grow{padding:8px 12px;gap:10px}.gtitle{font-size:21px}}
+.tb-chip{display:inline-flex;align-items:center}
+.tb-chip .fw-root{display:inline-block;background:none!important;padding:0!important}
+.timepanel{max-width:640px;margin:8px auto;text-align:left}
+.planlist2 .gicon{font:900 22px/1 'Nunito',sans-serif;background:#efe3c6;border-radius:50%;color:#5a3a22}
+.planlist2 .grow.done .gicon{background:#3f9b4a;color:#fff}.planlist2 .grow.done{background:#eef7ea}
+/* phones: the shared top bar (← · ⏱ chip · wallet chip · ⚙) fits 390 px with the wallet 1.3 compact chips */
+@media (max-width:520px){ #topbar{gap:4px;padding:8px 4px;justify-content:space-between} #topbar .tb-back,#topbar .tb-gear{width:44px;height:44px;min-width:44px;flex:none} #topbar .tb-back svg,#topbar .tb-gear svg{width:24px;height:24px} .tb-today,.tb-wallet{flex:none;margin:0} }
+#topbar .fw-root{font-size:16px!important}

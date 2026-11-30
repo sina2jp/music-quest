@@ -4,7 +4,7 @@
   'use strict';
   var G = window;
   var MQ = (G.MQ = G.MQ || {});
-  MQ.version = '202611271300';
+  MQ.version = '202611300500';
   MQ.app = 'music';
   MQ.speed = 1; // tests raise this to run rhythm items faster
 
@@ -1981,6 +1981,9 @@
         ido.appendChild(h('div.actions', [watch, goBtn]));
         goBtn.resolve = res;
         function runDemo() { MQ.runItem(dh, C.make(demoSpec), { mentor: ls.mentor, demo: true }); }
+        // v2.1: one main button per screen ("My turn"); the demo's own buttons are secondary
+        var calm = function () { Array.prototype.forEach.call(dh.querySelectorAll('.primary'), function (b) { b.classList.remove('primary'); }); };
+        try { var mo = new MutationObserver(calm); mo.observe(dh, { subtree: true, childList: true, attributes: true, attributeFilter: ['class'] }); var r0 = res; res = function () { mo.disconnect(); r0(); }; goBtn.resolve = res; } catch (e) {}
         setTimeout(runDemo, 400);
       });
       // we do (guided)
@@ -2945,7 +2948,7 @@
       (s.compose || s.trail) ? null : h('button.btn.primary', { onclick: function () { MQ.go('songPlay', { id: s.id }); } }, '🎹 Play it'),
       h('button.btn.arrow', { 'aria-label': 'Next song', onclick: function () { MQ.go('songs', { i: (i + 1) % lib.length }, { replace: true }); } }, '▶'),
     ])]));
-    return { el: el, title: 'My songs', bg: 'music_room', music: null, learning: true, cleanup: function () { if (playing) playing.stop(); } };
+    return { el: el, title: 'My songs', bg: 'music_room', music: null, learning: false, cleanup: function () { if (playing) playing.stop(); } };
   };
   MQ.screens.songPlay = function (p) {
     var s = library().filter(function (x) { return x.id === p.id; })[0];
@@ -3072,7 +3075,7 @@
   // ---------- Parent corner (grown-up screen; not a kid screen) ----------
   MQ.screens.parent = function (p) {
     var tab = p.tab || 'lessons';
-    var tabs = h('div.tabs', [['lessons', 'My Lessons data'], ['learn', 'Learn units'], ['rewards', 'Rewards'], ['sync', 'Family sync'], ['data', 'Progress & privacy'], ['extras', 'Extras']].map(function (t) { return h('button.tab' + (tab === t[0] ? '.on' : ''), { onclick: function () { MQ.go('parent', { tab: t[0] }, { replace: true }); } }, t[1]); }));
+    var tabs = h('div.tabs', [['lessons', 'My Lessons data'], ['learn', 'Learn units'], ['rewards', 'Rewards'], ['sync', 'Family sync'], ['data', 'Progress & privacy']].map(function (t) { return h('button.tab' + (tab === t[0] ? '.on' : ''), { onclick: function () { MQ.go('parent', { tab: t[0] }, { replace: true }); } }, t[1]); }));
     var body = h('div.parentbody');
     var head = h('div.parenthead', [h('h1.title', 'Parent corner')]);
     var el = h('div.card.parent', [head, tabs, body]);
@@ -3547,9 +3550,10 @@
     var week = { lessons: 0, practiceMin: 0, piecesPracticed: 0, quests: 0, signoffs: 0, days: {} };
     Object.keys(P.path.lessons || {}).forEach(function (id) { var r = P.path.lessons[id]; if (r && r.done && !r.tested && r.at && Date.parse(r.at) >= wsMs) week.lessons++; });
     var pieces = {};
+    var wm = S.weekMinutes(P, ws);
     for (var i = 0; i < 7; i++) {
       var d = new Date(ws.getFullYear(), ws.getMonth(), ws.getDate() + i), k = MQ.today(d);
-      var min = Math.round((secs[k] || 0) / 60);
+      var min = wm[k] || 0;
       week.days[DAYN[i]] = min; week.practiceMin += min;
       if (days[k]) { week.quests += days[k].quests || 0; (days[k].pieces || []).forEach(function (p) { pieces[p] = 1; }); }
       if ((pr.signoffs || {})[k]) week.signoffs++;
@@ -3575,23 +3579,15 @@
     try { var s = S.buildSummary(MQ.P); return f.writeSummary('music', { week: s.week, total: s.total, lastActive: s.lastActive }); } catch (e) { MQ.logError(e); return false; }
   };
 
-  // ---------- practice minutes (My Piano Lessons and instrument practice) ----------
-  var lastTick = Date.now(), unsaved = 0;
-  setInterval(function () {
-    var t = Date.now(), dt = Math.min(15000, t - lastTick); lastTick = t;
-    var c = MQ.current(); if (!c || !c.practice || !MQ.P) return;
-    if (document.visibilityState === 'hidden') return;
-    var heard = MQ.mic && MQ.mic.on && t - (MQ.mic.lastActive || 0) < 60000;
-    var touched = t - Math.max(MQ.input.lastActivity || 0, S.lastPointer || 0) < 60000;
-    if (!heard && !touched) return;
-    var pr = MQ.P.practice; pr.secs = pr.secs || {};
-    var day = MQ.today(); pr.secs[day] = Math.round((pr.secs[day] || 0) + dt / 1000);
-    unsaved += dt;
-    if (unsaved >= 60000) { unsaved = 0; MQ.save(); }
-  }, 5000);
-  ['pointerdown', 'keydown'].forEach(function (ev) { window.addEventListener(ev, function () { S.lastPointer = Date.now(); }, true); });
-  MQ.on('leave', function (prev) { if (prev && prev.practice && unsaved > 0) { unsaved = 0; MQ.save(); } });
-  S.practiceMinutesToday = function () { return Math.round(((MQ.P.practice.secs || {})[MQ.today()] || 0) / 60); };
+  // ---------- practice minutes: counted by the family wallet (1.3) for all apps, read with FW.timeToday() ----------
+  function FWt() { var f = window.FamilyWallet; return f && typeof f.timeToday === 'function' ? f : null; }
+  S.practiceMinutesToday = function () { var f = FWt(); if (f) { try { var t = f.timeToday(); return (t.apps && t.apps.music) || 0; } catch (e) { MQ.logError(e); } } return Math.round(((MQ.P.practice.secs || {})[MQ.today()] || 0) / 60); };
+  /** this week's music minutes per day (Sun..Sat) from the wallet; older data from the v2.0 counter */
+  S.weekMinutes = function (P, ws) {
+    var out = {}, f = FWt(), wk = null; try { wk = f && f.timeWeek ? f.timeWeek(0) : null; } catch (e) { wk = null; }
+    for (var i = 0; i < 7; i++) { var k = MQ.today(new Date(ws.getFullYear(), ws.getMonth(), ws.getDate() + i)); var fromW = wk && wk.days ? wk.days.filter(function (d) { return d.day === k; })[0] : null; out[k] = (fromW && fromW.apps && fromW.apps.music) || Math.round((((P.practice || {}).secs || {})[k] || 0) / 60); }
+    return out;
+  };
 
   // ---------- keep musicQuest.v1 small (the family server caps a key at 300 KB) ----------
   S.SIZE = { keepDays: 60, keepSongs: 60, maxPieceStates: 40, maxSrs: 300, target: 200000 };
@@ -3700,6 +3696,12 @@
     pine: '<path ' + F + ' d="M12 2.5l-6 9h3.5L5 18h14l-4.5-6.5H18z"/><rect ' + F + ' x="10.8" y="18" width="2.4" height="3.5"/>',
     owl: '<circle ' + S + ' cx="8.5" cy="10.5" r="3"/><circle ' + S + ' cx="15.5" cy="10.5" r="3"/><path ' + S + ' d="M5 6.5l2 1M19 6.5l-2 1M12 13l-1 2h2zM6 15c1 4 3 6 6 6s5-2 6-6"/>',
     gem: '<path ' + F + ' d="M12 2.5l5.5 5v9L12 21.5l-5.5-5v-9z"/>',
+    pencil: '<path ' + S + ' d="M4 20l1.2-4.6L16 4.6a2 2 0 0 1 2.8 0l.6.6a2 2 0 0 1 0 2.8L8.6 18.8zM14 6.6l3.4 3.4"/>',
+    guitar: '<path ' + S + ' d="M14 10l6-6M18 2.5l3.5 3.5M9.5 9.5c-2-1-4.5-.3-5.6 1.5-1.3 2.2-.6 3.6.6 4.5-1 .9-1.8 2.8-.4 4.3s3.4.6 4.3-.4c.9 1.2 2.3 1.9 4.5.6 1.8-1.1 2.5-3.6 1.5-5.6"/><circle ' + F + ' cx="10" cy="14" r="1.6"/>',
+    cart: '<path ' + S + ' d="M3 4h2.5l2.2 10.5h10.6L20.5 7H7"/><circle ' + F + ' cx="9.5" cy="19" r="1.6"/><circle ' + F + ' cx="17" cy="19" r="1.6"/>',
+    back: '<path ' + S + ' stroke-width="2.6" d="M19 12H5M11 5l-7 7 7 7"/>',
+    coin: '<circle ' + S + ' cx="12" cy="12" r="8.5"/><circle ' + S + ' cx="12" cy="12" r="5"/>',
+    dots: '<circle ' + F + ' cx="5" cy="12" r="2.2"/><circle ' + F + ' cx="12" cy="12" r="2.2"/><circle ' + F + ' cx="19" cy="12" r="2.2"/>',
     usb: '<path ' + S + ' d="M12 3v15M12 3l-2 3h4zM12 13l-4-2.5V8M12 15.5l4-2.5v-2.5"/><circle ' + F + ' cx="12" cy="19.5" r="2"/><rect ' + F + ' x="6.8" y="6.5" width="2.4" height="2"/><circle ' + F + ' cx="16" cy="9.5" r="1.3"/>',
   };
   MQ.ICONS = I;
@@ -3715,7 +3717,7 @@
     '🔒': 'lock', '🏠': 'home', '🔁': 'loop', '↻': 'retry', '⏱': 'timer', '🎯': 'target', '👀': 'eye', '🤫': 'hush', '⭐': 'star', '★': 'star',
     '😕': 'sad', '🙂': 'ok', '😃': 'happy', '🎤': 'mic', '⌨': 'keyboard', '🥋': 'belt', '🧭': 'compass', '🤔': 'why', '🫱': 'handR', '🫲': 'handL',
     '⬆': 'up', '⬇': 'down', '↗': 'upright', '↘': 'downright', '🎵': 'note', '🎶': 'notes', '♪': 'note', '🗺': 'map', '🕷': 'spider', '🔔': 'bell',
-    '🔤': 'abc', '✨': 'sparkle', '🌲': 'pine', '🦉': 'owl', '💎': 'gem', '🔌': 'usb', '⏸': 'stop',
+    '🔤': 'abc', '✨': 'sparkle', '🌲': 'pine', '🦉': 'owl', '💎': 'gem', '🔌': 'usb', '⏸': 'stop', '✏': 'pencil', '🎸': 'guitar', '🛒': 'cart', '⋯': 'dots', '←': 'back', '♩': 'note', '🪙': 'coin',
   };
   MQ.ICON_MAP = MAP;
   var keys = Object.keys(MAP).sort(function (a, b) { return b.length - a.length; });
@@ -4463,13 +4465,20 @@
       var seen = {}; G.prepare(song).hands.rh.events.forEach(function (e) { if (!e.rest) seen[e.n] = 1; });
       charts = h('div.charts.mini', Object.keys(seen).sort(function (a, b) { return T.midi(a) - T.midi(b); }).slice(0, 6).map(function (n) { return MQ.svg(N.recorder(n, MQ.recorder.system(), { maxH: 110, label: MQ.recorder.label(n) }), 'chart'); }));
     }
+    var heard = !!((MQ.P.songs2[song.id] || {}).steps || {}).listen;
+    var startBtn = h('button.btn.primary.big', { onclick: function () {
+      MQ.audio.sfx('select');
+      if (heard || S.mode === 'wait') { PL.start(song, S); return; }
+      startBtn.disabled = true; startBtn.textContent = '🔊 Listen first…';
+      listening = PL.listen(song, wrap, S, function () { listening = null; var s2 = V.songState(song.id); s2.steps.listen = 1; MQ.save(); heard = true; startBtn.disabled = false; PL.start(song, settingsFor(song)); });
+    } }, S.mode === 'wait' ? '▶ Start (wait mode)' : '▶ Start');
     var el = h('div.card.songready', [
-      h('div.songhead', [h('h1.title', song.title), h('div.chip.step', stepTxt), h('div.chip.inp', PL.inputLabel(S.input) + (S.mode !== 'play' ? ' · ' + (S.mode === 'wait' ? 'Wait mode' : 'Loop') : ''))]),
+      h('div.songhead', [h('h1.title', song.title), h('div.chip.step', stepTxt + ' · ' + PL.inputLabel(S.input) + (S.mode !== 'play' ? ' · ' + (S.mode === 'wait' ? 'Wait mode' : 'Loop') : ''))]),
       charts, wrap,
       h('div.actions', [
         h('button.btn', { onclick: function () { MQ.audio.sfx('tap'); if (listening) { listening.stop(); listening = null; return; } listening = PL.listen(song, wrap, S, function () { listening = null; var s2 = V.songState(song.id); if (!s2.steps.listen) { s2.steps.listen = 1; MQ.save(); if (S.step.id === 'listen') MQ.refresh(); } }); } }, '🔊 Listen'),
-        h('button.btn.primary.big', { onclick: function () { MQ.audio.sfx('select'); PL.start(song, S); } }, S.step.id === 'listen' ? '▶ Play anyway' : S.mode === 'wait' ? '▶ Start (wait mode)' : '▶ Play'),
-        h('button.btn', { onclick: function () { PL.changeSheet(song); } }, '⚙ Change'),
+        startBtn,
+        h('button.btn', { onclick: function () { PL.changeSheet(song); } }, '⚙ Options'),
       ]),
     ]);
     return { el: el, title: 'Play Songs', bg: 'music_room', music: null, learning: true, practice: true, cleanup: function () { if (listening) listening.stop(); } };
@@ -4626,6 +4635,7 @@
     PL.last = { song: song, s: S, grade: g, feedback: fb, notes: notes, pay: payNotes };
     MQ.go('songResult2', { id: song.id }, { replace: true });
   };
+  PL.simpleFeedback = function (fb) { var good = fb.filter(function (f) { return f.kind === 'good'; })[0], fix = fb.filter(function (f) { return f.kind !== 'good'; })[0]; return [good, fix].filter(Boolean); };
   MQ.screens.songResult2 = function (p) {
     var L = PL.last; if (!L || L.song.id !== p.id) return MQ.screens.song2({ id: p.id });
     var song = L.song, g = L.grade, S = L.s;
@@ -4639,10 +4649,10 @@
     if (passed) acts.push(h('button.btn.primary.big', { onclick: function () { MQ.go('song2', { id: song.id }, { replace: true }); } }, sn.done ? '✔ Done' : '▶ Next step'));
     var el = h('div.card.songresult', [
       h('div.stars', [V.stars(g.stars, 64)]),
-      h('ul.fb', L.feedback.map(function (f) { var ic = { good: 'star', note: 'target', rest: 'hush', miss: 'eye', late: 'timer', early: 'timer', steady: 'metronome', drift: 'bulb', info: 'bulb' }[f.kind] || 'note'; return h('li.fb-' + f.kind, [MQ.ico(ic, 'lead'), f.text]); })),
+      h('ul.fb', PL.simpleFeedback(L.feedback).map(function (f) { var ic = { good: 'star', note: 'target', rest: 'hush', miss: 'eye', late: 'timer', early: 'timer', steady: 'metronome', drift: 'bulb', info: 'bulb' }[f.kind] || 'note'; return h('li.fb-' + f.kind, [MQ.ico(ic, 'lead'), f.text]); })),
       L.pay.length ? h('div.reward', L.pay.map(function (x) { return h('span.rw', x); })) : null,
       wrap,
-      h('div.legend', [h('span.lg.ok', 'right'), h('span.lg.late', 'early/late'), h('span.lg.wrong', 'wrong note'), h('span.lg.missed', 'missed')]),
+      h('div.legend', [h('span.lg.ok', 'right'), h('span.lg.late', 'timing'), h('span.lg.wrong', 'wrong'), h('span.lg.missed', 'missed')]),
       h('div.actions', acts),
     ]);
     return { el: el, title: song.title, bg: 'music_room', music: g.stars >= 2 ? 'victory' : null, learning: false };
@@ -4681,7 +4691,7 @@
     });
     function done() { alive = false; off(); var g = G.gradeWait(log); PL.finishRun(song, S, g, []); }
     show();
-    var el = h('div.card.songplaying', [h('div.songhead', [h('h1.title', song.title), h('div.chip.step', 'Wait mode: play the glowing note')]), hint, wrap, piano ? piano.el : null, h('div.actions', [h('button.btn', { onclick: function () { if (log.length) done(); else MQ.back(); } }, '■ Finish')])]);
+    var el = h('div.card.songplaying', [h('div.songhead', [h('h1.title', song.title), h('div.chip.step', 'Wait mode: play the glowing note')]), hint, wrap, piano ? piano.el : null, h('div.actions', [h('button.btn.primary.big', { onclick: function () { if (log.length) done(); else MQ.back(); } }, '■ Finish')])]);
     return { el: el, title: 'Play Songs', bg: 'music_room', music: null, learning: true, practice: true, graded: true, cleanup: function () { alive = false; off(); if (piano) piano.destroy(); } };
   };
 
@@ -5661,7 +5671,7 @@
     var el = h('div.card.center.plan', [
       h('h1.title', 'Today\u2019s Practice Plan'),
       h('p.say', steps.length + ' short steps, about ' + V.plural(mins, 'minute') + '.'),
-      h('ol.planlist', steps.map(function (s, i) { var d = (pd.steps || {})[s.id]; return h('li' + (d ? '.done' : i === next ? '.now' : ''), [h('span.pn', d ? '✔' : String(i + 1)), h('span.pt', s.title), h('span.pm', s.min + ' min')]); })),
+      MQ.glist([{ title: '', rows: steps.map(function (s, i) { var d = (pd.steps || {})[s.id]; return { key: 'step' + (i + 1), icon: d ? '✔' : String(i + 1), label: s.title, badge: d ? 'done' : s.min + ' min', cls: d ? 'done' : i === next ? 'now' : '', onClick: function () { MQ.go('planStep', { i: i }); } }; }) }], { cls: 'planlist2' }),
       h('div.actions', [next >= 0 ? h('button.btn.primary.big', { onclick: function () { MQ.go('planStep', { i: next }); } }, '▶ Step ' + (next + 1)) : h('button.btn.primary.big', { onclick: function () { MQ.go('planDone'); } }, pd.finished ? '✔ Done today' : '✔ Finish')]),
     ]);
     return { el: el, title: 'My Lessons', bg: 'music_room', music: null, learning: false };
@@ -6209,6 +6219,210 @@ window.MQ_SONGS2 = [
   }
 ];
 
+/* 39-simple.js */
+/* Music Quest v2.1 "Simple & clear" — the family UI rules:
+   Home = one big Continue (today's next step) + 3 doors (Learn · Play Songs · My Lessons) + More.
+   One top bar everywhere: ← Back · title · ⏱ Today · wallet · ⚙ grown-ups. Everything else lives in More
+   (a uniform list in labelled groups) or the Parent corner. Nothing is deleted: every screen keeps its route. */
+(function () {
+  'use strict';
+  var MQ = window.MQ, h = MQ.h, V = MQ.v2, LN = MQ.learn, L2 = MQ.lessons2, PL = MQ.player;
+
+  // ---------- one uniform list in labelled groups (counts as one control) ----------
+  MQ.glist = function (groups, o) {
+    o = o || {};
+    return h('div.glist' + (o.cls ? '.' + o.cls : ''), groups.filter(function (g) { return g && g.rows && g.rows.length; }).map(function (g) {
+      return h('section.ggroup', [g.title ? h('h2.gtitle', g.title) : null, h('div.grows', g.rows.map(function (r) {
+        var kids = [h('span.gicon', r.icon || '▶'), h('span.gtext', [h('span.glabel', r.label), r.sub ? h('span.gsub', r.sub) : null]), r.badge != null ? (typeof r.badge === 'string' ? h('span.gbadge', r.badge) : h('span.gbadge', [r.badge])) : null];
+        if (!r.onClick) return h('div.grow.static' + (r.cls ? '.' + r.cls : ''), kids);
+        return h('button.grow' + (r.cls ? '.' + r.cls : ''), { 'data-key': r.key || '', onclick: function () { MQ.audio.sfx('select'); r.onClick(); } }, kids);
+      }))]);
+    }));
+  };
+  function go(name, params) { return function () { MQ.go(name, params || {}); }; }
+
+  // ---------- the top bar (the same in every family app) ----------
+  var GEAR = '<svg viewBox="0 0 24 24" width="28" height="28" aria-hidden="true"><path fill="#3e2716" d="M19.4 13a7.6 7.6 0 0 0 0-2l2.1-1.6-2-3.5-2.5 1a7.4 7.4 0 0 0-1.7-1l-.4-2.6h-4l-.4 2.6a7.4 7.4 0 0 0-1.7 1l-2.5-1-2 3.5L4.6 11a7.6 7.6 0 0 0 0 2l-2.1 1.6 2 3.5 2.5-1a7.4 7.4 0 0 0 1.7 1l.4 2.6h4l.4-2.6a7.4 7.4 0 0 0 1.7-1l2.5 1 2-3.5zM12 15.5A3.5 3.5 0 1 1 12 8.5a3.5 3.5 0 0 1 0 7z"/></svg>';
+  var BACK = '<svg viewBox="0 0 24 24" width="28" height="28" aria-hidden="true"><path fill="none" stroke="#3e2716" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" d="M19 12H5M11 5l-7 7 7 7"/></svg>';
+  MQ.topbar = function (spec) {
+    var tb = MQ.$('#topbar'); tb.innerHTML = '';
+    var isHome = spec.name === 'home' || spec.name === 'welcome';
+    var back = h('button.tb-back', { 'aria-label': 'Back', title: 'Back', onclick: function () { MQ.audio && MQ.audio.sfx('back'); MQ.back(); } }, MQ.svg(BACK, 'tbsvg'));
+    if (isHome) back.style.visibility = 'hidden';
+    var title = h('div.tb-title', spec.title || 'Music Quest');
+    var today = h('div.tb-today');
+    var wallet = h('div.tb-wallet', { 'data-wallet': '1' });
+    var gear = h('button.tb-gear', { 'aria-label': 'Grown-ups', title: 'Grown-ups', onclick: function () { MQ.audio && MQ.audio.sfx('tap'); MQ.parent.askPin().then(function (ok) { if (ok) MQ.go('parent'); }); } }, MQ.svg(GEAR, 'gearsvg'));
+    if (spec.parent) gear.style.visibility = 'hidden';
+    MQ.append(tb, [back, title, today, wallet, gear]);
+    MQ.todayChip(today);
+    if (MQ.wallet) MQ.wallet.mountCounter(wallet);
+  };
+  /** ⏱ Today chip: wallet 1.3 draws it when present; until then, today's practice minutes */
+  var chip = null; // one chip for the whole session, re-attached to each new top bar (like the counter)
+  MQ.todayChip = function (el) {
+    var f = window.FamilyWallet;
+    if (f && typeof f.mountTodayChip === 'function') {
+      var skin = MQ.wallet.skin ? MQ.wallet.skin() : undefined;
+      if (chip && chip.skin !== skin) { try { if (chip.api && chip.api.destroy) chip.api.destroy(); } catch (e) {} chip = null; }
+      if (!chip) { var holder = h('span.tb-chip'); try { chip = { holder: holder, skin: skin, api: f.mountTodayChip(holder, { app: 'music', skin: skin }) }; } catch (e) { MQ.logError(e); chip = null; } }
+      if (chip) { el.appendChild(chip.holder); return chip.api; }
+    }
+    var mins = MQ.sync ? MQ.sync.practiceMinutesToday() : 0;
+    el.appendChild(h('button.tb-todaychip', { 'aria-label': 'Today: ' + mins + ' minutes', onclick: function () { MQ.go('today'); } }, [MQ.ico('timer'), mins + ' min']));
+  };
+
+  // ---------- Continue: today's practice plan first ----------
+  function lessonWhen(days) { return days === 0 ? 'lesson today' : days === 1 ? 'lesson tomorrow' : 'lesson in ' + days + ' days'; }
+  MQ.v21Continue = function () {
+    var data = MQ.lessons.load();
+    if (data && !L2.planDone()) {
+      var steps = L2.buildPlan(data), pd = L2.planDay(), done = steps.filter(function (s) { return (pd.steps || {})[s.id]; }).length, nl = L2.nextLesson(data);
+      return { kind: 'plan', label: 'Today\u2019s practice plan · ' + (done ? 'step ' + Math.min(done + 1, steps.length) + ' of ' + steps.length : steps.length + ' steps') + (nl ? ' · ' + lessonWhen(nl.days) : ''), icon: '🎹', go: function () { MQ.go('plan'); } };
+    }
+    var t = MQ.v2Continue();
+    if (data && L2.planDone()) t.label = '✔ Plan done · ' + t.label;
+    return t;
+  };
+
+  // ---------- Home ----------
+  MQ.screens.home = function () {
+    if (!MQ.P.nickname) return MQ.screens.welcome();
+    var t = MQ.v21Continue();
+    var navi = h('img.home-navi', { src: MQ.art.portrait('navi'), alt: '' });
+    var taps = 0; navi.addEventListener('click', function () { taps++; navi.classList.add('wiggle'); setTimeout(function () { navi.classList.remove('wiggle'); }, 400); if (taps >= 3) MQ.wallet.secret('tap_navi'); });
+    var el = h('div.home.home2.home21', [
+      h('div.home-hello', [navi, h('div', [h('h1.display.small', 'Music Quest'), h('p.say', 'Hi, ' + MQ.P.nickname + '! Ready to play?')])]),
+      h('button.tile.primary.continue', { 'data-key': 'continue', onclick: function () { MQ.audio.sfx('select'); t.go(); } }, [h('span.ticon', '▶'), h('span.tlabel', 'Continue'), h('span.tsub', t.icon + ' ' + t.label)]),
+      h('div.doors', [
+        h('button.tile.door', { 'data-key': 'learn', onclick: function () { MQ.audio.sfx('select'); MQ.go('learn'); } }, [h('span.ticon', '📖'), h('span.tlabel', 'Learn'), h('span.tsub', 'Read & Count')]),
+        h('button.tile.door', { 'data-key': 'songs', onclick: function () { MQ.audio.sfx('select'); MQ.go('songs2'); } }, [h('span.ticon', '🎼'), h('span.tlabel', 'Play Songs'), h('span.tsub', 'Graded, with stars')]),
+        h('button.tile.door', { 'data-key': 'lessons', onclick: function () { MQ.audio.sfx('select'); MQ.go('lessons2'); } }, [h('span.ticon', '🎹'), h('span.tlabel', 'My Lessons'), h('span.tsub', 'With your teacher')]),
+      ]),
+      h('button.btn.more', { 'data-key': 'more', onclick: function () { MQ.audio.sfx('select'); MQ.go('more'); } }, '⋯ More'),
+    ]);
+    return { el: el, title: 'Music Quest', bg: 'home', music: MQ.wallet.homeTrack || 'forest', learning: false };
+  };
+
+  // ---------- Today (the chip's screen) ----------
+  MQ.screens.today = function () {
+    var mins = MQ.sync ? MQ.sync.practiceMinutesToday() : 0, data = MQ.lessons.load(), pd = L2.planDay();
+    var steps = data ? L2.buildPlan(data) : [], done = steps.filter(function (s) { return (pd.steps || {})[s.id]; }).length;
+    var t = MQ.v21Continue();
+    var f = window.FamilyWallet, panel = null;
+    if (f && typeof f.mountTimeToday === 'function') { panel = h('div.timepanel'); try { f.mountTimeToday(panel, { app: 'music', skin: MQ.wallet.skin ? MQ.wallet.skin() : undefined }); } catch (e) { MQ.logError(e); panel = null; } }
+    var el = h('div.card.center.today', [
+      h('h1.title', ['⏱ ', 'Today']),
+      panel,
+      panel ? null : MQ.glist([{ title: '', rows: [
+        { icon: '⏱', label: V.plural(mins, 'practice minute'), sub: tokenRule() },
+        data ? { icon: '🎹', label: 'Practice plan: ' + done + ' of ' + steps.length + ' steps', sub: pd.finished ? 'Done today ✔' : 'Keep going!' } : null,
+        { icon: '🎓', label: V.plural(LN.counts().passed, 'unit') + ' learned' },
+      ].filter(Boolean) }]),
+      h('div.actions', [h('button.btn.primary.big', { onclick: function () { t.go(); } }, '▶ Continue')]),
+    ]);
+    return { el: el, title: 'Today', bg: 'music_room', music: null, learning: false };
+  };
+
+  /** the family rule in words, from the wallet (the parent can change it) */
+  function tokenRule() {
+    var f = window.FamilyWallet, t = {}; try { if (f && f.timeToday) t = f.timeToday() || {}; } catch (e) {}
+    var s = 'Every ' + (t.perMinutes || 10) + ' minutes = 1 🪙 (up to ' + (t.dailyMax || 6) + ' a day).';
+    if (t.missedRule) s += ' Under ' + (t.missedGoal || 20) + ' minutes in a day: −' + (t.missedTake || 2) + ' 🪙.';
+    return s;
+  }
+  // ---------- More: everything else, in one uniform list ----------
+  MQ.screens.more = function () {
+    var midi = MQ.midi.status === 'on' && MQ.midi.inputs.length ? 'Connected: ' + MQ.midi.inputs[0] : 'Connect a USB piano or test the mic';
+    var groups = [
+      { title: 'Play more', rows: [
+        { key: 'recorder', icon: '🥋', label: 'Recorder belts', sub: 'Belt lessons, white to black', onClick: go('recorder') },
+        { key: 'free', icon: '🎶', label: 'Free play', sub: 'Piano keys and metronome', onClick: go('free') },
+        { key: 'mysongs', icon: '🎵', label: 'My songs', sub: 'Songs you wrote', onClick: go('songs') },
+        { key: 'compose', icon: '✏', label: 'Composer', sub: 'Write a new song', onClick: go('compose') },
+        { key: 'ocarina', icon: '🎶', label: 'Ocarina', sub: '12-hole ocarina trail', onClick: go('trail', { inst: 'ocarina' }) },
+        { key: 'ukulele', icon: '🎸', label: 'Ukulele', sub: 'First chords', onClick: go('trail', { inst: 'ukulele' }) },
+      ] },
+      { title: 'Classic activities', rows: [
+        { key: 'path', icon: '🗺', label: 'Classic music path', sub: 'Levels and bosses', onClick: go('path') },
+        { key: 'quest', icon: '🎹', label: 'Classic practice quest', sub: 'Daily piece quest', onClick: go('myLessons') },
+        { key: 'placement', icon: '🦉', label: 'Check my level', onClick: go('placementAsk') },
+        { key: 'classichome', icon: '🏠', label: 'Classic home', onClick: go('classicHome') },
+      ] },
+      { title: 'Piano, mic and sound', rows: [
+        { key: 'setup', icon: '🔌', label: 'USB piano and microphone', sub: midi, onClick: go('settingsInst') },
+        { key: 'sound', icon: '🔊', label: 'Sound and note names', onClick: go('settingsSound') },
+        { key: 'look', icon: '✨', label: 'Look', sub: MQ.P.settings.look === 'grove' ? 'Starlit Grove' : 'Hyrule', onClick: go('settings') },
+      ] },
+      { title: 'Treasure', rows: [
+        { key: 'today', icon: '⏱', label: 'My time today', sub: tokenRule(), onClick: go('today') },
+        { key: 'treasure', icon: '💎', label: 'Treasure room', sub: 'Tokens, items, finds', onClick: go('treasure') },
+        { key: 'market', icon: '🛒', label: 'Market', onClick: go('market') },
+      ] },
+    ];
+    var el = h('div.card.more', [h('h1.title', ['⋯ ', 'More']), MQ.glist(groups)]);
+    return { el: el, title: 'More', bg: 'kakariko', music: null, learning: false, list: true };
+  };
+
+  // ---------- Learn: the next step + all units in one list ----------
+  var v20LearnCard = MQ.screens.learn;
+  MQ.screens.learnUnit = function (p) { var order = LN.order(), i = p.id ? order.indexOf(LN.unit(p.id)) : (p.idx || 0); return v20LearnCard({ idx: Math.max(0, i) }); };
+  MQ.screens.learn = function (p) {
+    if (p && (p.idx != null || p.id)) return MQ.screens.learnUnit(p); // old route: one unit card
+    var nx = LN.nextOverall();
+    function row(u) {
+      var st = LN.status(u.id), md = LN.memDue(u.id);
+      var badge = md && md.ready ? '🧠 check' : { new: '', learning: '•', graduated: '🎓', mastered: '⭐', confirmed: '✔' }[st];
+      var step = LN.next(u.id);
+      // one tap starts the unit's next step; a finished unit opens its card (status, review, grown-up confirm)
+      return { key: u.id, icon: u.lane === 'read' ? '📖' : '🥁', label: LN.label(u).split(' · ')[1], sub: LN.label(u).split(' · ')[0] + (step !== 'locked' ? ' · ' + LN.STEP_WORD[step] : ''), badge: badge || null, cls: nx && nx.unit === u ? 'now' : '', onClick: step === 'locked' ? go('learnUnit', { id: u.id }) : function () { LN.open(u.id, step); } };
+    }
+    var el = h('div.card.learnlist', [
+      h('div.actions', [nx ? h('button.btn.primary.big', { onclick: function () { MQ.audio.sfx('select'); LN.open(nx.unit.id, nx.step); } }, '▶ ' + LN.label(nx.unit) + ' · ' + LN.STEP_WORD[nx.step]) : h('span.chip', 'Everything learned! 🎓')]),
+      MQ.glist([{ title: '📖 Read', rows: LN.lane('read').map(row) }, { title: '🥁 Count', rows: LN.lane('count').map(row) }]),
+    ]);
+    return { el: el, title: 'Learn: Read & Count', bg: 'temple_of_time', music: 'field', learning: false, list: true };
+  };
+
+  // ---------- Play Songs: one list; a song screen with one clear Start ----------
+  MQ.screens.songs2 = function () {
+    var party = L2.partySong(), last = MQ.P.v2last && MQ.P.v2last.kind === 'song' ? V.song(MQ.P.v2last.id) : null, first = party || last || V.byInstrument('piano')[0];
+    function row(s) {
+      var st = MQ.P.songs2[s.id] || {}, belt = s.instrument === 'recorder' ? V.beltForSong(s.id) : null;
+      return { key: s.id, icon: s.instrument === 'recorder' ? '🪈' : '🎹', label: s.title.replace(/ \(recorder\)$/i, ''), sub: belt ? belt.name + ' test' : (s.composer || 'Traditional').split('(')[0].trim(), badge: V.stars(st.bestStars || 0, 22), onClick: go('song2', { id: s.id }) };
+    }
+    var piano = V.byInstrument('piano').filter(function (s) { return !party || s.id !== party.id; }).sort(function (a, b) { return (a.level || 0) - (b.level || 0); });
+    var el = h('div.card.songlist', [
+      h('div.actions', [h('button.btn.primary.big', { onclick: function () { MQ.go('song2', { id: first.id }); } }, '▶ ' + first.title)]),
+      MQ.glist([party ? { title: '🎄 Party piece', rows: [row(party)] } : null, { title: '🎹 Piano songs', rows: piano.map(row) }, { title: '🪈 Recorder songs', rows: V.byInstrument('recorder').map(row) }]),
+    ]);
+    return { el: el, title: 'Play Songs', bg: 'music_room', music: null, learning: false, list: true };
+  };
+
+  // ---------- My Lessons: today's plan + this week in one list ----------
+  MQ.screens.lessons2 = function () {
+    var data = L2.data(), sample = L2.isSample(), nl = L2.nextLesson(data), party = L2.party(data), pd = L2.planDay();
+    var tip = data.teacherNotes || (data.pieces[0] && data.pieces[0].teacherNotes) || '';
+    var isParty = function (pc) { return data.partyPiece && (pc.id === data.partyPiece.pieceId || pc.title.toLowerCase() === String(data.partyPiece.title || '').toLowerCase()); };
+    var chips = [];
+    if (nl) chips.push(h('div.cd', [h('b', 'Next lesson'), h('span', MQ.parseDay(nl.date).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' }) + ' · ' + (nl.days === 0 ? 'today' : nl.days === 1 ? 'tomorrow' : 'in ' + nl.days + ' days'))]));
+    if (party && party.date) chips.push(h('div.cd.party', [h('b', '🎄 ' + party.name), h('span', party.days === 0 ? 'today' : party.days === 1 ? 'tomorrow' : 'in ' + party.days + ' days')]));
+    var groups = [
+      { title: 'Pieces', rows: data.pieces.map(function (pc) { var song = L2.songFor(pc); return { key: pc.id, icon: song ? '🎼' : '🧭', label: pc.title, sub: song ? 'Play with grading' : 'Practice Coach', badge: isParty(pc) ? 'party' : pc.status, onClick: function () { if (song) MQ.go('song2', { id: song.id }); else MQ.go('coach', { pieceId: pc.id }); } }; }) },
+      (data.technique || []).length ? { title: 'Technique', rows: data.technique.map(function (t) { return { key: t.id, icon: '🥁', label: t.name, badge: t.targetTempo ? '♩=' + t.targetTempo : null }; }) } : null,
+      (data.weeklyGoals || []).length ? { title: 'Goals this week', rows: data.weeklyGoals.map(function (g) { return { icon: '🎯', label: g }; }) } : null,
+    ];
+    var el = h('div.card.lessons2', [
+      sample ? h('div.chip.sample', 'Sample week: a grown-up adds the code (⚙)') : (data.method ? h('div.chip', data.method) : null),
+      h('div.countdowns', chips),
+      tip ? h('div.tipcard', [h('b', L2.tipLabel(data) + ': '), tip]) : null,
+      h('div.actions', [h('button.btn.primary.big', { onclick: function () { MQ.go('plan'); } }, pd.finished ? '✔ Plan done · see it' : '▶ Today\u2019s practice plan')]),
+      MQ.glist(groups),
+    ]);
+    return { el: el, title: 'My Lessons', bg: 'music_room', music: null, learning: false, list: true };
+  };
+})();
+
 /* 99-main.js */
 /* Music Quest — boot. */
 (function () {
@@ -6236,6 +6450,8 @@ window.MQ_SONGS2 = [
     }
     window.addEventListener('resize', function () { var c = MQ.current(); if (c) MQ.setScene(c.bg || 'kokiri'); });
     if (MQ.P.nickname) MQ.home(); else MQ.go('welcome', {}, { replace: true });
+    MQ.openHash = function () { var hs = decodeURIComponent((location.hash || '').replace(/^#\/?/, '')).split('?')[0]; if (hs && hs !== 'home' && MQ.screens[hs] && MQ.P.nickname) MQ.go(hs, {}); };
+    MQ.openHash(); window.addEventListener('hashchange', MQ.openHash);
     if (MQ.iconsStart) MQ.iconsStart();
     document.documentElement.classList.add('ready');
     MQ.booted = true;
