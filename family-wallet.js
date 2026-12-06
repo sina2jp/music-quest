@@ -3,6 +3,16 @@
  * Grammar & Spelling Quest and Security Quest.
  * Copy this file unchanged into every app (same origin, same localStorage). No dependencies, no framework, no network.
  *
+ * 1.5 TOKENS ONLY + THE TODAY PLAN (ship with family-sync.js 1.3.3, unchanged; data format unchanged)
+ *   He sees tokens and the parent's rewards only: the module UI no longer shows shards, rupees, the Triforce, the Market,
+ *   cosmetics or Hero's Room. earn / finishUnit / beatBoss / comeback / secret / earnOnce / rupeesOnce / answer / buy /
+ *   equip / setGoal / migrateApp / adjust(app) / adjustRupees stay callable and pay nothing (earnOnce still records the
+ *   once id). Tokens: 1 per 10 active minutes over all apps, at most 6 a day (unchanged); no missed-day penalty on days
+ *   from NO_MISSED_FROM (2026-12-06; earlier deductions stay). His saved treasures convert once per family into tokens
+ *   (op 'convert:1.5': 2 unspent shards or 50 rupees = 1 token; owned cosmetics refunded at catalog price first; the
+ *   Triforce sets 1.3 already credited stay and are frozen). Today plan: familyApps.today.v1 (grown-up key),
+ *   todayPlan(date), todayPlanSettings(), makeTodayPlan(prev, change), mountNextUp(el, { app }).
+ *
  * 1.4.1 THE GROWN-UP PLAYER (ship with family-sync.js 1.3.2): a second player per app for the parent, apart from his run.
  *   player.current() / mode() ('kid' | 'grownup' | 'view'), player.set('grownup', { pin }) (the family PIN on his laptop;
  *   back to him is one tap; after 30 idle minutes his laptop returns to him by itself), player.key(k) -> k + '@gp',
@@ -106,7 +116,7 @@
   // CORE: storage, the shared ledger (shards + rupees), earning rules, rewards, tickets, the market and the inventory.
   // ===================================================================================================================
   var VERSION = 1; // the data version of familyApps.wallet.v1
-  var MODULE_VERSION = '1.4.1';
+  var MODULE_VERSION = '1.5.0';
   var KEYS = {
     wallet: 'familyApps.wallet.v1',
     inventory: 'familyApps.inventory.v1',
@@ -117,7 +127,10 @@
     tokens: 'familyApps.tokens.v1', // 1.3: token operations (ticket spends, grown-up adjustments, notes) + start day
     player: 'familyApps.player.v1', // 1.4.1: who plays on this device ('kid' | 'grownup'); this device only
     gpStats: 'familyApps.gpStats.v1', // 1.4.1: the grown-up player's own time and lessons; this device only
+    today: 'familyApps.today.v1', // 1.5: the grown-up's daily plan (order + minutes per weekday); kid devices read it
   };
+  var TOKENS_ONLY = true; // 1.5: tokens are the only currency he sees (shards, rupees and the Market pay nothing)
+  var NO_MISSED_FROM = '2026-12-06'; // 1.5: no missed-day penalty on this day or later
   // The apps registry (generic over N apps). piece: 'triangle' (a Triforce piece) or 'note' (the Ocarina note).
   var APP_INFO = {
     math: { name: 'Math Arena', shard: 'Wisdom', color: '#d9a520', path: '../math-arena/', piece: 'triangle' },
@@ -554,6 +567,7 @@
   function earn(app, kind, amount, reason, opts) {
     opts = opts || {};
     if (gpMode() !== 'kid') return { granted: 0, why: gpMode() === 'grownup' ? 'grownup' : 'view-only' }; // 1.4.1
+    if (TOKENS_ONLY) return { granted: 0, why: 'tokens-only' }; // 1.5: no shards
     if (!isApp(app) || !SHARD_KINDS[kind]) return { granted: 0, why: 'invalid' };
     amount = Math.round(Number(amount) || 0);
     if (amount <= 0) return { granted: 0, why: 'invalid' };
@@ -608,6 +622,7 @@
   function earnRupees(app, amount, reason, opts) {
     opts = opts || {};
     if (gpMode() !== 'kid') return 0; // 1.4.1
+    if (TOKENS_ONLY) return 0; // 1.5: no rupees
     amount = Math.round(Number(amount) || 0);
     if (!isApp(app) || amount <= 0) return 0;
     if (!opts.always && guessing(app)) return 0;
@@ -660,7 +675,7 @@
   }
   /** Release banked shards now if any are due (apps may call this at start; writes only when something is released). */
   function releaseBanked(app) {
-    if (!isApp(app) || gpMode() !== 'kid') return 0;
+    if (!isApp(app) || gpMode() !== 'kid' || TOKENS_ONLY) return 0;
     var w0 = load();
     if (!hasDueBank(w0, app, dayKey(now()))) return 0;
     var got = updateWallet(function (w) { var n = releaseBankIn(w, app); if (n) triforceDayCheck(w, app, dayKey(now())); return n || false; });
@@ -680,6 +695,18 @@
       return res;
     }
     if (!isApp(app) || onceId == null || String(onceId) === '') { res.reason = 'invalid'; return res; }
+    if (TOKENS_ONLY) { // 1.5: pays nothing; the once id is still recorded (repeat checks and wallet.once readers keep working)
+      var oid = String(onceId).slice(0, 120);
+      updateWallet(function (w) {
+        var oo = (w.once = w.once && typeof w.once === 'object' ? w.once : {});
+        var om = (oo[app] = oo[app] && typeof oo[app] === 'object' ? oo[app] : {});
+        if (om[oid] != null) { res.reason = 'repeat'; return false; }
+        om[oid] = dayNum(now());
+        res.reason = 'tokens-only';
+        return true;
+      });
+      return res;
+    }
     var id = String(onceId).slice(0, 120);
     shards = Math.max(0, Math.min(20, Math.round(Number(shards) || 0)));
     if (!shards) { res.reason = 'invalid'; return res; }
@@ -720,7 +747,7 @@
   }
   /** Rupees only for the first correct answer on itemId within 30 days (per app; at most 5,000 ids remembered). */
   function rupeesOnce(app, itemId, rupees, label) {
-    if (gpMode() !== 'kid') return 0; // 1.4.1
+    if (gpMode() !== 'kid' || TOKENS_ONLY) return 0; // 1.4.1 / 1.5
     if (!isApp(app) || itemId == null || String(itemId) === '') return 0;
     rupees = Math.max(0, Math.min(100, Math.round(Number(rupees) || 0)));
     if (!rupees || guessing(app)) return 0;
@@ -815,7 +842,7 @@
       }
       return 0;
     }
-    if (guessing(app) || s.rupees.correct <= 0) return 0;
+    if (TOKENS_ONLY || guessing(app) || s.rupees.correct <= 0) return 0; // 1.5: wrong answers still pause time while guessing
     var ref = String(lessonId == null ? 'lesson' : lessonId);
     return updateWallet(function (w) {
       var cap = w.settings.rupees.lessonCap;
@@ -855,6 +882,7 @@
     // 1.2: review / graduated content: the minutes count (days[d][app]) but earn no shards (also kept in days[d].rep)
     if (opts && opts.repeat && s.noRepeats) { d.rep = d.rep && typeof d.rep === 'object' ? d.rep : {}; d.rep[app] = (d.rep[app] || 0) + ms; }
     writeTime(t);
+    if (TOKENS_ONLY) return 0; // 1.5: minutes and tokens only (no time shards)
     var earnMs = d[app] - ((d.rep && d.rep[app]) || 0);
     var due = Math.min(s.dailyTimeCap, Math.floor(earnMs / (s.minutesPerShard * 60000)));
     if (day !== dayKey(now())) return 0; // the part of a tick before midnight: minutes only
@@ -1161,7 +1189,7 @@
     var next = missedOn(ts, dayAdd(today, 1));
     ts.perMinutes = cur.perMinutes;
     ts.dailyMax = cur.dailyMax;
-    ts.missedRule = !!(mo || next);
+    ts.missedRule = !!((mo && today < NO_MISSED_FROM) || (next && dayAdd(today, 1) < NO_MISSED_FROM)); // 1.5
     var mref = mo || next || missed[missed.length - 1] || { goalMin: TOKEN_DEFAULTS.goalMin, take: TOKEN_DEFAULTS.take };
     ts.goalMin = mref.goalMin;
     ts.take = mref.take;
@@ -1303,16 +1331,19 @@
   function tokenState() {
     var t = now();
     var today = dayKey(t);
+    maybeConvert(); // 1.5: the one-time conversion (writes only on a kid device with current data)
     var ts = tokenSettings();
+    tokenSettingsCache = ts;
     var log = readTimeLog();
     var legacy = readTime();
     var tk = readTokens();
     var start = tk.start && tk.start <= today ? tk.start : today;
-    var T = balanceOf(load()).triforces || 0;
+    var conv = conversionState(tk, load());
+    var T = conv.tri; // 1.5: the Triforce sets 1.3 credited, frozen at the conversion
     var opsBy = {};
     var excused = {};
     for (var id in tk.ops) {
-      if (/^tri:\d+$/.test(id)) continue;
+      if (/^tri:\d+$/.test(id) || /^convert:/.test(id)) continue; // 1.5: the conversion is added once below
       var o = tk.ops[id];
       if (o.kind === 'excuse' || /^excuse:/.test(id)) {
         var xd = isDay(o.day) ? o.day : id.slice(7);
@@ -1332,6 +1363,9 @@
       if (td > today) td = today;
       (triBy[td] = triBy[td] || []).push(k);
     }
+    var convDay = dayKey(timeOf(conv.at));
+    if (convDay < start) convDay = start;
+    if (convDay > today) convDay = today;
     var bal = 0;
     var lines = [];
     var timeTokens = 0;
@@ -1350,13 +1384,17 @@
         bal += ts.triforceTokens;
         lines.push({ id: 'tri:' + kk, day: d, at: (tk.ops['tri:' + kk] && tk.ops['tri:' + kk].at) || d + 'T12:00:00', kind: 'triforce', n: ts.triforceTokens, why: 'Full set #' + kk + ' (+' + ts.triforceTokens + ')' });
       });
+      if (d === convDay && (conv.done || conv.n > 0)) { // 1.5: one line for the one-time conversion
+        bal += conv.n;
+        lines.push({ id: conv.id, day: d, at: conv.at, kind: 'convert', n: conv.n, why: 'Old treasures converted \u2192 ' + conv.n + ' ' + (conv.n === 1 ? 'token' : 'tokens') });
+      }
       (opsBy[d] || []).sort(function (x, y) { return timeOf(x.o.at) - timeOf(y.o.at); }).forEach(function (e) {
         var n = Math.round(Number(e.o.n) || 0);
         bal += n;
         if (n < 0 && e.o.kind === 'spend') spent += -n;
         lines.push({ id: e.id, day: d, at: e.o.at, kind: e.o.kind || 'adjust', n: n, why: String(e.o.why || ''), ref: e.o.ref || null });
       });
-      var m = d > start ? missedOn(ts, d) : null; // the missed-day rule starts the day after tokens start
+      var m = d > start && d < NO_MISSED_FROM ? missedOn(ts, d) : null; // the missed-day rule starts the day after tokens start; 1.5: none from NO_MISSED_FROM
       if (d === today) {
         var capped = r.dailyMax <= 0 || tok >= r.dailyMax;
         todayInfo = { day: d, minutes: mins, seconds: c.total, apps: c.apps, tokens: tok, perMinutes: r.perMinutes, dailyMax: r.dailyMax, capped: capped, nextIn: capped ? null : r.perMinutes - (mins % r.perMinutes), missedGoal: m ? m.goalMin : null, missedTake: m ? m.take : 0, atRisk: !!(m && mins < m.goalMin && !excused[d]) };
@@ -1371,7 +1409,7 @@
       }
     }
     lines.sort(function (x, y) { return x.day < y.day ? 1 : x.day > y.day ? -1 : timeOf(y.at) - timeOf(x.at); });
-    return { balance: Math.max(0, bal), raw: bal, start: start, today: todayInfo, triforces: T, triforceTokens: T * ts.triforceTokens, timeTokens: timeTokens, spent: spent, settings: ts, lines: lines, excused: excused };
+    return { balance: Math.max(0, bal), raw: bal, start: start, today: todayInfo, triforces: T, triforceTokens: T * ts.triforceTokens, timeTokens: timeTokens, spent: spent, settings: ts, lines: lines, excused: excused, conversion: conv };
   }
   function tokens() {
     return tokenState();
@@ -1390,7 +1428,7 @@
     var ts = st.settings;
     return {
       day: td.day, apps: apps, seconds: td.apps, minutes: td.minutes, tokens: td.tokens, perMinutes: td.perMinutes, dailyMax: td.dailyMax, nextIn: td.nextIn, capped: td.capped, balance: st.balance,
-      goal: ts.dailyGoalMinutes, tokensAtGoal: Math.min(td.dailyMax, Math.floor(ts.dailyGoalMinutes / td.perMinutes)), ticketPrice: ts.ticketPrice,
+      goal: planGoal(td.day, ts.dailyGoalMinutes), tokensAtGoal: Math.min(td.dailyMax, Math.floor(planGoal(td.day, ts.dailyGoalMinutes) / td.perMinutes)), ticketPrice: ts.ticketPrice,
       missedRule: ts.missedRule, missedGoal: td.missedGoal != null ? td.missedGoal : ts.goalMin, missedTake: td.missedTake || ts.take, atRisk: td.atRisk,
     };
   }
@@ -1484,6 +1522,7 @@
   // ---------- parent adjustments ----------
   function adjust(app, amount, reason) {
     if (app === 'tokens') return adjustTokens(amount, reason);
+    if (TOKENS_ONLY) return false; // 1.5: shards are gone
     amount = Math.round(Number(amount) || 0);
     if (!isApp(app) || !amount || !String(reason || '').trim()) return false;
     return updateWallet(function (w) {
@@ -1494,6 +1533,7 @@
     });
   }
   function adjustRupees(amount, reason) {
+    if (TOKENS_ONLY) return false; // 1.5: rupees are gone
     amount = Math.round(Number(amount) || 0);
     if (!amount || !String(reason || '').trim()) return false;
     return updateWallet(function (w) {
@@ -1772,7 +1812,7 @@
   function migrateApp(app, opts) {
     opts = opts || {};
     if (!isApp(app)) return null;
-    if (gpMode() !== 'kid') return { rupees: 0, tokens: 0, owned: 0 }; // 1.4.1
+    if (gpMode() !== 'kid' || TOKENS_ONLY) return { rupees: 0, tokens: 0, owned: 0 }; // 1.4.1 / 1.5
     var moved = { rupees: 0, tokens: 0, owned: 0 };
     var rupees = Math.max(0, Math.round(Number(opts.rupees) || 0));
     var tokens = Math.max(0, Math.round(Number(opts.tokens) || 0));
@@ -2004,6 +2044,7 @@
   /** Buy an item with shared rupees. why: 'ok' | 'owned' | 'short' | 'unknown'. */
   function buy(id) {
     if (gpMode() !== 'kid') return { ok: false, why: gpMode() === 'grownup' ? 'grownup' : 'view-only' }; // 1.4.1: his rupees, his Market
+    if (TOKENS_ONLY) return { ok: false, why: 'closed' }; // 1.5: the Market is closed
     var it = itemById(id);
     if (!it) return { ok: false, why: 'unknown' };
     if (owns(id)) return { ok: false, why: 'owned' };
@@ -2028,7 +2069,7 @@
     return { ok: true, why: 'ok' };
   }
   function equip(slot, id) {
-    if (gpMode() !== 'kid') return false; // 1.4.1
+    if (gpMode() !== 'kid' || TOKENS_ONLY) return false; // 1.4.1 / 1.5
     if (id != null) {
       var it = itemById(id);
       if (!it || it.slot !== slot || !owns(id)) return false;
@@ -2040,7 +2081,7 @@
     });
   }
   function setGoal(id) {
-    if (gpMode() !== 'kid') return false; // 1.4.1
+    if (gpMode() !== 'kid' || TOKENS_ONLY) return false; // 1.4.1 / 1.5
     if (id != null && (!itemById(id) || owns(id))) return false;
     return updateInventory(function (inv) {
       if (inv.goal === (id || null)) return false;
@@ -2104,6 +2145,170 @@
   };
   function names(skin) {
     return NAMES[skin] || NAMES.hyrule;
+  }
+
+  // =================================================================================================================
+  // 1.5: THE ONE-TIME CONVERSION OF HIS SAVED TREASURES, AND THE TODAY PLAN
+  // =================================================================================================================
+  var CONVERT_ID = 'convert:1.5';
+  var tokenSettingsCache = null;
+  var convSeenAt = null; // when this page first looked (a sync pull after this makes the data current)
+  var converting = false;
+  /** What his saved treasures are worth: { n, shards, rupees, refund, tri }. n = floor((25 x shards + rupees + refund) / 50).
+   *  With `cutoff` (ms): as they stood then (ledger events after it are taken back out; items bought after it are not refunded). */
+  function computeConversion(w, cutoff) {
+    var st = w.settings;
+    var later = {}, laterRupees = 0, boughtLater = {};
+    if (cutoff != null) {
+      for (var e0 = 0; e0 < w.events.length; e0++) {
+        var ev = w.events[e0];
+        if (!ev || timeOf(ev.at) < cutoff) continue; // at the cutoff ms or later: after the conversion
+        var am = Math.round(Number(ev.amount) || 0);
+        if (ev.kind === 'rupee' || ev.kind === 'buy') { laterRupees += am; if (ev.kind === 'buy' && ev.ref) boughtLater[ev.ref] = 1; }
+        else if (looksLikeApp(ev.app)) later[ev.app] = (later[ev.app] || 0) + am;
+      }
+    }
+    var bal = {};
+    for (var k0 in w.totals) {
+      if (k0 === 'rupees' || !looksLikeApp(k0) || !w.totals[k0]) continue;
+      bal[k0] = Math.max(0, (Number(w.totals[k0].earned) || 0) - (Number(w.totals[k0].spent) || 0) - (later[k0] || 0));
+    }
+    var b = { rupees: Math.max(0, (Number(w.totals.rupees.earned) || 0) - (Number(w.totals.rupees.spent) || 0) - laterRupees) };
+    for (var a0 in bal) b[a0] = bal[a0];
+    var T = triforcesIn(b, st) || 0;
+    var S = 0;
+    for (var k in bal) S += bal[k];
+    var used = 0; // the shards inside the full sets 1.3 already credited as tokens
+    if (st.mode === 'any') used = T * st.anyCost;
+    else for (var i = 0; i < st.appsInSet.length; i++) used += T * (st.perApp[st.appsInSet[i]] || 0);
+    S = Math.max(0, S - used);
+    var R = Math.max(0, b.rupees || 0);
+    var refund = 0; // cosmetics he owns disappear: their catalog price comes back as rupees first
+    var inv = inventory();
+    for (var j = 0; j < inv.owned.length; j++) {
+      if (boughtLater[inv.owned[j]]) continue;
+      for (var c = 0; c < CATALOG.length; c++) if (CATALOG[c].id === inv.owned[j] && !CATALOG[c].free && CATALOG[c].price > 0) { refund += CATALOG[c].price; break; }
+    }
+    return { n: Math.floor((25 * S + R + refund) / 50), shards: S, rupees: R, refund: refund, tri: T };
+  }
+  function conversionState(tk, w) {
+    var op = tk.ops[CONVERT_ID];
+    if (op && typeof op === 'object' && isFinite(Number(op.n))) {
+      var r = { done: true, virtual: false, id: CONVERT_ID, n: Math.max(0, Math.round(Number(op.n))), shards: op.shards || 0, rupees: op.rupees || 0, refund: op.refund || 0, tri: Math.max(0, Math.round(Number(op.tri) || 0)), at: op.at };
+      // treasures from before the conversion that reached this laptop later (another laptop that was offline): count them
+      // too, the same way on every laptop (the larger of what the op stored and what the merged data shows at its time)
+      var cut = computeConversion(w, timeOf(op.at));
+      var per = tokenSettingsCache ? tokenSettingsCache.triforceTokens : TOKEN_DEFAULTS.triforceTokens;
+      if (cut.tri * per + cut.n > r.tri * per + r.n) { r.n = cut.n; r.tri = cut.tri; r.shards = cut.shards; r.rupees = cut.rupees; r.refund = cut.refund; r.grown = true; }
+      return r;
+    }
+    var c = computeConversion(w);
+    return { done: false, virtual: true, id: CONVERT_ID, n: c.n, shards: c.shards, rupees: c.rupees, refund: c.refund, tri: c.tri, at: iso(now()) };
+  }
+  /** Write the conversion once: a kid device (or one without family sync) whose data is current; never a grown-up device. */
+  function maybeConvert() {
+    if (converting) return false;
+    if (convSeenAt == null) convSeenAt = now();
+    var tk0 = readTokens();
+    if (tk0.ops[CONVERT_ID]) return false;
+    if (deviceRole() === 'grownup' || gpMode() !== 'kid') return false;
+    var cfg = readJSON(SYNC_CFG);
+    if (cfg && cfg.role) {
+      var FSm = env.sync || (root && root.FamilySync);
+      var stt = null;
+      try { stt = FSm && typeof FSm.status === 'function' ? FSm.status() : null; } catch (e) {}
+      if (!stt || !stt.lastSyncAt || timeOf(stt.lastSyncAt) < convSeenAt) return false; // wait for a pull in this page
+    }
+    var c = computeConversion(load());
+    if (c.n <= 0 && c.tri <= 0) return false; // nothing to convert (yet)
+    converting = true;
+    try {
+      ensureStart();
+      var tk = readTokens();
+      if (tk.ops[CONVERT_ID]) return false;
+      tk.ops[CONVERT_ID] = { at: iso(now()), n: c.n, kind: 'convert', why: 'Old treasures converted \u2192 ' + c.n + ' ' + (c.n === 1 ? 'token' : 'tokens'), shards: c.shards, rupees: c.rupees, refund: c.refund, tri: c.tri };
+      return writeTokens(tk);
+    } finally {
+      converting = false;
+    }
+  }
+  function conversion() {
+    return clone(tokenState().conversion);
+  }
+
+  // ---------- the today plan (familyApps.today.v1, written by the grown-up) ----------
+  var WEEKDAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+  var TODAY_DEFAULT = [{ app: 'math', minutes: 20 }, { app: 'grammar', minutes: 15 }, { app: 'language', minutes: 10 }, { app: 'music', minutes: 15 }];
+  var BONUS_APPS = ['code', 'security'];
+  function normPlanDay(list) {
+    if (!Array.isArray(list)) return null;
+    var out = [];
+    for (var i = 0; i < list.length && out.length < 6; i++) {
+      var x = list[i];
+      if (!x || !isApp(x.app) || out.some(function (y) { return y.app === x.app; })) continue;
+      out.push({ app: x.app, minutes: clampInt(x.minutes, 5, 120, 15) });
+    }
+    return out;
+  }
+  /** { v, days: { mon: [{ app, minutes }], … } (defaults filled), custom: { mon: true|false, … } }. */
+  function todayPlanSettings() {
+    var v = readJSON(KEYS.today);
+    var days = {}, custom = {};
+    for (var i = 0; i < WEEKDAYS.length; i++) {
+      var wd = WEEKDAYS[i];
+      var nd = v && v.days && typeof v.days === 'object' ? normPlanDay(v.days[wd]) : null;
+      custom[wd] = !!nd;
+      days[wd] = nd || clone(TODAY_DEFAULT);
+    }
+    return { v: 1, days: days, custom: custom, updatedAt: (v && v.updatedAt) || null };
+  }
+  /** The next familyApps.today.v1: { day, items } | { day, reset: true } | { reset: true } (the grown-up writes it). */
+  function makeTodayPlan(prev, change) {
+    prev = prev && typeof prev === 'object' ? prev : {};
+    change = change || {};
+    var days = {};
+    var pd = prev.days && typeof prev.days === 'object' ? prev.days : {};
+    for (var i = 0; i < WEEKDAYS.length; i++) { var nd = normPlanDay(pd[WEEKDAYS[i]]); if (nd) days[WEEKDAYS[i]] = nd; }
+    if (change.reset && !change.day) days = {};
+    else if (change.day && WEEKDAYS.indexOf(change.day) >= 0) {
+      if (change.reset) delete days[change.day];
+      else days[change.day] = normPlanDay(change.items) || [];
+    }
+    return { v: 1, days: days, updatedAt: iso(now()) };
+  }
+  function weekdayOf(day) {
+    var p = String(day).split('-');
+    return WEEKDAYS[(new Date(+p[0], +p[1] - 1, +p[2], 12).getDay() + 6) % 7];
+  }
+  /** Today's plan with what is done: { day, weekday, items:[{ app, name, path, minutes, done, remaining, complete }],
+   *  bonus:[{ app, name, path, done }], minutes, doneMinutes, remaining, complete, next }. done = minutes so far (all laptops). */
+  function todayPlan(date) {
+    var day = isDay(date) ? date : dayKey(date == null ? now() : timeOf(date));
+    var wd = weekdayOf(day);
+    var plan = todayPlanSettings().days[wd];
+    var mins = splitMinutes(combinedDay(readTimeLog(), readTime(), day).apps);
+    var items = plan.map(function (x) {
+      var done = mins[x.app] || 0;
+      return { app: x.app, name: APP_INFO[x.app].name, path: APP_INFO[x.app].path, minutes: x.minutes, done: done, remaining: Math.max(0, x.minutes - done), complete: done >= x.minutes };
+    });
+    var inPlan = plan.map(function (x) { return x.app; });
+    var bonus = BONUS_APPS.concat(APPS.filter(function (a) { return BONUS_APPS.indexOf(a) < 0; })).filter(function (a) { return inPlan.indexOf(a) < 0 && isApp(a) && (BONUS_APPS.indexOf(a) >= 0 || (mins[a] || 0) > 0); }).map(function (a) {
+      return { app: a, name: APP_INFO[a].name, path: APP_INFO[a].path, done: mins[a] || 0 };
+    });
+    var tot = 0, dm = 0, rem = 0, next = null;
+    items.forEach(function (x) { tot += x.minutes; dm += Math.min(x.done, x.minutes); rem += x.remaining; if (!x.complete && !next) next = x; });
+    return { day: day, weekday: wd, items: items, bonus: bonus, minutes: tot, doneMinutes: dm, remaining: rem, complete: !next, next: next };
+  }
+  function planGoal(day, fallback) {
+    var p = todayPlanSettings().days[weekdayOf(day)];
+    var tot = 0;
+    p.forEach(function (x) { tot += x.minutes; });
+    return tot > 0 ? tot : fallback;
+  }
+  /** 1.5: the hint is the next app in today's plan (no shards). */
+  function lowestPlan() {
+    var tp = todayPlan();
+    return tp.next ? { app: tp.next.app, text: 'Next up: ' + tp.next.name + '!', isNew: false } : null;
   }
 
   // =================================================================================================================
@@ -2324,10 +2529,15 @@
     guessing: guessing, tickActive: tickActive, startTracker: startTracker, todayMinutes: function (app) { return todayMinutes(app); },
     streak: streakOf, adjust: adjust, adjustRupees: adjustRupees,
     rewards: rewards, saveRewards: saveRewards, tickets: tickets, markUsed: markUsed, canClaim: canClaim, claim: claim,
-    today: today, events: events, weeklyReport: weeklyReport, lowest: lowest,
+    today: today, events: events, weeklyReport: weeklyReport, lowest: function (skin) { return TOKENS_ONLY ? lowestPlan() : lowest(skin); },
     migrateApp: migrateApp, migrated: migrated,
-    catalog: catalog, registerItems: registerItems, itemById: itemById, itemName: itemName, catName: catName, weeklyItem: weeklyItem,
-    inventory: inventory, owns: owns, buy: buy, equip: equip, setGoal: setGoal, equippedItems: equippedItems, affordable: affordable, goalProgress: goalProgress,
+    catalog: function (app) { return TOKENS_ONLY ? [] : catalog(app); }, registerItems: registerItems, itemById: itemById, itemName: itemName, catName: catName,
+    weeklyItem: function () { return TOKENS_ONLY ? null : weeklyItem(); },
+    inventory: inventory, owns: owns, buy: buy, equip: equip, setGoal: setGoal,
+    equippedItems: function () { if (!TOKENS_ONLY) return equippedItems(); var o = {}; for (var i = 0; i < SLOTS.length; i++) o[SLOTS[i]] = null; return o; },
+    affordable: function (app) { return TOKENS_ONLY ? null : affordable(app); }, goalProgress: function (app) { return TOKENS_ONLY ? null : goalProgress(app); },
+    TOKENS_ONLY: TOKENS_ONLY, NO_MISSED_FROM: NO_MISSED_FROM, WEEKDAYS: WEEKDAYS.slice(), TODAY_DEFAULT: clone(TODAY_DEFAULT), BONUS_APPS: BONUS_APPS.slice(),
+    todayPlan: todayPlan, todayPlanSettings: todayPlanSettings, makeTodayPlan: makeTodayPlan, conversion: conversion,
     names: names, onChange: onChange, dayKey: dayKey, weekStart: weekStart,
     registerApp: registerApp, isNew: function (app) { return isNew(app); },
     MODULE_VERSION: MODULE_VERSION, earnOnce: earnOnce, rupeesOnce: rupeesOnce, releaseBanked: releaseBanked, policy: policy, daily: daily, bankedNow: bankedNow,
@@ -2444,6 +2654,13 @@
       '@media (max-width:420px){.fw-tchip,.fw-counter{padding:0 8px;gap:3px;letter-spacing:-.01em;min-width:0;font-weight:600}.fw-mini-tri{width:20px;height:20px}}',
       '@media (max-width:359px){.fw-tchip .fw-unit{display:none}}',
       '.fw-tchip .fw-chip-sep{opacity:.45;font-weight:400}',
+      '.fw-view-pill{border-radius:999px;padding:0 12px;min-height:44px;font-size:16px;font-weight:700;white-space:nowrap;background:#e8eef7;color:#24406e;border-color:#9fb3d6}',
+      '.fw-nextup{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:18px}', '.fw-nextup a.fw-btn{text-decoration:none}',
+      '.fw-nextup .fw-done{font-weight:800;color:var(--fw-accent)}',
+      '.fw-plan{list-style:none;margin:8px 0 0;padding:0}', '.fw-plan li{display:flex;justify-content:space-between;gap:10px;padding:6px 0;border-bottom:1px solid var(--fw-line)}',
+      '.fw-plan li.fw-ok-item b::before{content:"\\2714  ";color:var(--fw-accent)}',
+      '.fw-led{list-style:none;margin:0;padding:0;font-size:15px}', '.fw-led li{display:flex;justify-content:space-between;gap:10px;padding:5px 0;border-bottom:1px solid var(--fw-line)}',
+      '.fw-led .neg{color:#b3261e}',
       '.fw-gp-badge{background:#3b2a5c;color:#fff;border-color:#3b2a5c}', '.fw-gp-badge:hover{filter:brightness(1.1)}',
       '.fw-tchip.fw-gp{border-color:#6e45ad;color:#3b2a5c;background:#f3eefb}', '.fw-view-badge{background:#e8eef7;color:#24406e;border-color:#9fb3d6}',
       '.fw-gp-note{margin:0 0 12px;color:var(--fw-muted);font-size:15px}', '.fw-gp-switch{border-color:#6e45ad;color:#3b2a5c}',
@@ -2583,6 +2800,7 @@
           h('div', { 'class': 'fw-dgoal-track', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': String(td.goal), 'aria-valuenow': String(Math.min(td.minutes, td.goal)), 'aria-label': 'Daily goal' }, [h('span', { style: 'width:' + gpct + '%' })]),
           h('p', { 'class': 'fw-dgoal-line', text: goalLine(td) })
         ]),
+        planNodes(),
         h('div', null, bars),
         h('div', { 'class': 'fw-tsum' }, [
           h('div', { 'class': 'fw-tbox' }, [h('b', { text: String(td.minutes) }), h('span', { text: 'minutes today' })]),
@@ -3674,6 +3892,250 @@
       run();
       var off = FW.onChange(run);
       return function () { if (typeof off === 'function') off(); off = null; };
+    };
+
+    // =================================================================================================================
+    // 1.5: TOKENS ONLY. The wallet, counter, goal, Market and PIN corner show tokens and the parent's rewards only.
+    // =================================================================================================================
+    function planNodes() {
+      if (typeof FW.todayPlan !== 'function') return null;
+      var tp = FW.todayPlan();
+      if (!tp.items.length) return h('p', { 'class': 'fw-muted', text: 'No plan today: free choice!' });
+      return h('ul', { 'class': 'fw-plan', 'aria-label': 'Today\u2019s plan' }, tp.items.map(function (x) {
+        return h('li', { 'class': x.complete ? 'fw-ok-item' : '', 'data-app': x.app }, [h('b', { text: x.name }), h('span', { text: Math.min(x.done, x.minutes) + ' / ' + x.minutes + ' min' })]);
+      }));
+    }
+    // exactly one "View only" pill per page (the first live chip or counter mount draws it)
+    var viewPillOwner = null;
+    function viewPill(me) {
+      if (!viewPillOwner || viewPillOwner.dead || (viewPillOwner.root && !viewPillOwner.root.isConnected)) viewPillOwner = me;
+      if (viewPillOwner !== me) return null;
+      var vl = 'His run, view only on this grown-up device. Tap to play as the grown-up.';
+      return h('button', { type: 'button', 'class': 'fw-btn fw-view-pill', 'aria-label': vl, title: vl, key: 'view-pill', onclick: function () { openGpSheet(me.o || {}); } }, [h('span', { text: '\uD83D\uDC41 View only' })]);
+    }
+    function ownMount(el, render, o, cls) {
+      var me = { o: o, dead: false, root: null };
+      var base = makeMount(el, function () { return render(me); }, { cls: cls || 'fw-inline' });
+      me.root = base.root;
+      var destroy = base.destroy;
+      return { me: me, base: base, destroy: function () { me.dead = true; if (viewPillOwner === me) viewPillOwner = null; destroy(); } };
+    }
+    FW.mountTodayChip = function (el, o) {
+      o = o || {};
+      var mm = ownMount(el, function (me) {
+        var gm = FW.player ? FW.player.mode() : 'kid';
+        if (gm === 'view') return viewPill(me);
+        if (gm === 'grownup') {
+          var gs = FW.player.stats();
+          var gl = 'Grown-up player: ' + gs.today.minutes + ' minutes today on this device. Earns no rewards. Tap for your stats.';
+          return h('button', { type: 'button', 'class': 'fw-btn fw-tchip fw-gp', 'aria-label': gl, title: gl, key: 'chip', 'data-gp': '1', 'data-min': String(gs.today.minutes), onclick: function () { openGpSheet(o); } },
+            [h('span', { text: '\uD83D\uDC64' }), h('span', null, ['\u23F1 ' + gs.today.minutes, h('span', { 'class': 'fw-unit', text: ' min' })])]);
+        }
+        var td = FW.timeToday();
+        var label = 'Today: ' + td.minutes + ' of ' + td.goal + ' minutes of learning, ' + td.tokens + ' ' + tokWord(td.tokens) + '. Tap for My time today.';
+        return h('button', { type: 'button', 'class': 'fw-btn fw-tchip', 'aria-label': label, title: label, key: 'chip', 'data-min': String(td.minutes), 'data-tok': String(td.tokens),
+          onclick: function () { if (typeof o.onOpen === 'function') o.onOpen(); else openTimeSheet(o); } },
+          [h('span', null, ['\u23F1 ' + td.minutes + '/' + td.goal, h('span', { 'class': 'fw-unit', text: ' min' })]), h('span', { 'class': 'fw-chip-sep', text: '\u00b7' }), h('span', { text: '\uD83E\uDE99 ' + td.tokens })]);
+      }, o);
+      mm.base.root.style.display = 'inline-block';
+      var iv = setInterval(mm.base.update, 15000);
+      return { update: mm.base.update, destroy: function () { clearInterval(iv); mm.destroy(); }, open: function () { return openTimeSheet(o); } };
+    };
+    FW.mountCounter = function (el, o) {
+      o = o || {};
+      var mm = ownMount(el, function (me) {
+        var gm = FW.player ? FW.player.mode() : 'kid';
+        if (gm === 'view') return viewPill(me);
+        if (gm === 'grownup') {
+          var bl = 'Grown-up player is on. Rewards are paused. Tap to switch back or see your stats.';
+          return h('button', { type: 'button', 'class': 'fw-btn fw-counter fw-gp-badge', 'aria-label': bl, title: bl, key: 'counter', 'data-gp': gm, onclick: function () { openGpSheet(o); } }, [h('span', { text: '\uD83D\uDC64 Grown-up' })]);
+        }
+        var bal = FW.tokens().balance;
+        var ready = claimState(names(o.skin)).ok;
+        var label = bal + ' ' + tokWord(bal) + ' saved. ' + (ready ? 'A reward is ready to claim. ' : '') + 'Open your rewards.';
+        return h('button', { type: 'button', 'class': 'fw-btn fw-counter' + (ready ? ' fw-ready' : ''), 'aria-label': label, title: label, key: 'counter', 'data-tokens': String(bal),
+          onclick: typeof o.onOpen === 'function' ? function () { o.onOpen(); } : null }, [h('span', { 'aria-hidden': 'true', text: '\uD83C\uDF81' }), h('span', { 'class': 'fw-count', text: '\uD83E\uDE99 ' + bal })]);
+      }, o);
+      mm.base.root.style.display = 'inline-block';
+      return { update: mm.base.update, destroy: mm.destroy };
+    };
+    /** 1.5: "Next up: <app> →" (a link to the next app in today's plan), "Finish here: N min left", or "All done today!". */
+    FW.mountNextUp = function (el, o) {
+      o = o || {};
+      var mm = ownMount(el, function () {
+        if (FW.player && FW.player.mode() !== 'kid') return null;
+        var tp = FW.todayPlan();
+        var here = tp.items.filter(function (x) { return x.app === o.app; })[0];
+        var nx = tp.items.filter(function (x) { return !x.complete && x.app !== o.app; })[0];
+        if (!tp.items.length || tp.complete) return h('div', { 'class': 'fw-nextup', 'data-state': 'done', role: 'status' }, [h('span', { 'class': 'fw-done', text: 'All done today! \uD83C\uDF89' })]);
+        if (nx) return h('div', { 'class': 'fw-nextup', 'data-state': 'next', 'data-next': nx.app }, [
+          here && !here.complete ? h('span', { 'class': 'fw-muted', text: here.remaining + ' min left here \u00b7' }) : null,
+          btn('Next up: ' + nx.name + ' \u2192', null, { href: o.hrefFor ? o.hrefFor(nx.app) : nx.path, cls: 'fw-btn-primary', key: 'nextup' })
+        ]);
+        return h('div', { 'class': 'fw-nextup', 'data-state': 'here', role: 'status' }, [h('span', { text: 'Finish here: ' + here.remaining + ' min left, then you\u2019re done!' })]);
+      }, o, 'fw-inline');
+      var iv = setInterval(mm.base.update, 15000);
+      return { update: mm.base.update, destroy: function () { clearInterval(iv); mm.destroy(); } };
+    };
+    /** The wallet belongs to him: while the grown-up plays (or on a grown-up device) say so on top. */
+    function gpWrap(render) {
+      return function () {
+        var gm = FW.player ? FW.player.mode() : 'kid';
+        var nodes = render();
+        if (gm === 'kid') return nodes;
+        return [h('p', { 'class': 'fw-gp-note', role: 'note', 'data-gp-note': gm, text: gm === 'grownup' ? '\uD83D\uDC64 Grown-up player: rewards are paused. This is his wallet; nothing here changes while you play.' : '\uD83D\uDC41 View only: his wallet on a grown-up device.' }), nodes];
+      };
+    }
+    function ledgerList(limit) {
+      var l = FW.tokenLedger({ limit: limit || 8 });
+      if (!l.length) return h('p', { 'class': 'fw-muted', style: 'margin:0', text: 'Nothing yet.' });
+      return h('ul', { 'class': 'fw-led' }, l.map(function (x) {
+        return h('li', { 'data-kind': x.kind }, [h('span', { text: x.why || x.kind }), h('b', { 'class': x.n < 0 ? 'neg' : '', text: (x.n > 0 ? '+' : '') + x.n + ' \uD83E\uDE99' })]);
+      }));
+    }
+    FW.mountWallet = function (el, o) {
+      o = o || {};
+      var app = o.app;
+      var st = { view: 'main', ticketId: null, approved: {}, busy: false, msg: '' };
+      var m = {};
+      function go(patch) { for (var k in patch) st[k] = patch[k]; m.update(); }
+      function approve(t) {
+        if (st.busy || typeof o.pinCheck !== 'function') return;
+        st.busy = true;
+        var pr;
+        try { pr = Promise.resolve(o.pinCheck()); } catch (e) { pr = Promise.resolve(false); }
+        pr.then(function (ok) { st.busy = false; if (ok) { FW.markUsed(t.id); st.approved[t.id] = true; } m.update(); }, function () { st.busy = false; m.update(); });
+      }
+      function ticketCard(t, big) {
+        var tail = t.status === 'used' ? (st.approved[t.id] ? h('p', { 'class': 'fw-ok', text: 'Approved. Have fun!' }) : h('span', { 'class': 'fw-muted', text: 'Used \u2713' }))
+          : typeof o.pinCheck === 'function' ? btn('Grown-up: approve', function () { approve(t); }, { key: 'approve-' + t.id, disabled: st.busy }) : null;
+        return h('div', { 'class': 'fw-ticket' + (big ? ' fw-ticket-big' : '') + (t.status === 'used' ? ' fw-ticket-used' : ''), 'data-ticket': t.id }, [
+          h('span', { 'class': 'fw-ticket-emoji', 'aria-hidden': 'true', text: t.emoji || '\uD83C\uDF9F\uFE0F' }),
+          h('div', { 'class': 'fw-ticket-body' }, [h('div', { 'class': 'fw-item-name', text: t.rewardText || '' }), h('div', { 'class': 'fw-muted fw-small', text: t.status === 'used' ? 'Used' : 'Show a grown-up!' })]),
+          tail
+        ]);
+      }
+      function viewPick(n) {
+        var r = FW.rewards() || {};
+        return [
+          h('div', { 'class': 'fw-row', style: 'margin-bottom:12px' }, [btn('\u2190 Back', function () { go({ view: 'main', msg: '' }); }, { cls: 'fw-btn-quiet', key: 'back' })]),
+          h('h2', { 'class': 'fw-h2', text: 'Claim a reward' }),
+          h('div', { 'class': 'fw-reward-list' }, (r.list || []).map(function (rw) {
+            var c = FW.canClaim(rw.id) || {};
+            var cost = rw.price || 6;
+            return h('button', { type: 'button', 'class': 'fw-btn fw-reward', disabled: !c.ok, key: 'rw-' + rw.id, 'data-reward': rw.id,
+              onclick: function () { var t = FW.claim(rw.id, app); if (t) go({ view: 'ticket', ticketId: t.id, msg: '' }); else go({ msg: 'Not enough yet.' }); } }, [
+              h('span', { 'class': 'fw-ticket-emoji', 'aria-hidden': 'true', text: rw.emoji || '\uD83C\uDF81' }),
+              h('span', { text: rw.text }),
+              h('span', { 'class': 'fw-muted fw-small', text: '\uD83E\uDE99 ' + cost + ' ' + tokWord(cost) + (c.ok ? '' : c.why === 'short' ? ' \u00B7 ' + missingText(n, c) : '') })
+            ]);
+          })),
+          st.msg ? h('p', { 'class': 'fw-line', text: st.msg }) : null
+        ];
+      }
+      function viewTicket() {
+        var t = (FW.tickets() || []).filter(function (x) { return x.id === st.ticketId; })[0];
+        if (!t) { st.view = 'main'; return viewMain(names(o.skin)); }
+        return [h('h2', { 'class': 'fw-h2', text: 'Reward Ticket' }), ticketCard(t, true),
+          h('div', { 'class': 'fw-row' }, [btn('Done', function () { go({ view: 'main' }); }, { cls: t.status === 'used' ? 'fw-btn-primary fw-btn-big' : 'fw-btn-quiet', key: 'done' })])];
+      }
+      function viewMain(n) {
+        var tt = FW.timeToday();
+        var out = [];
+        out.push(h('section', { 'class': 'fw-card fw-tokens-card', 'data-tokens': String(tt.balance) }, [
+          h('span', { 'class': 'fw-big-num', text: '\uD83E\uDE99 ' + tt.balance }),
+          h('div', null, [h('b', { text: tokWord(tt.balance) + ' saved' }), h('div', { 'class': 'fw-small', text: 'Today ' + tt.minutes + '/' + tt.goal + ' min \u00b7 \uD83E\uDE99 ' + tt.tokens + ' today' }), h('div', { 'class': 'fw-muted fw-small', text: ruleLine(tt) })]),
+          btn('My time today', function () { openTimeSheet({ app: app, skin: o.skin }); }, { key: 'open-time' })
+        ]));
+        var nb = h('div');
+        FW.mountNextUp(nb, { app: app });
+        out.push(h('section', { 'class': 'fw-card' }, [h('h2', { 'class': 'fw-h2', text: 'Today\u2019s plan' }), planNodes(), h('div', { style: 'margin-top:10px' }, [nb])]));
+        var cs = claimState(n);
+        out.push(h('section', { 'class': 'fw-card' }, [btn('Claim a reward', function () { go({ view: 'pick', msg: '' }); }, { cls: 'fw-btn-primary fw-btn-big', disabled: !cs.ok, key: 'claim' }), cs.line ? h('p', { 'class': 'fw-line', text: cs.line }) : null]));
+        var all = FW.tickets() || [];
+        var earned = all.filter(function (t) { return t.status !== 'used'; });
+        var used = all.filter(function (t) { return t.status === 'used'; }).slice(0, 3);
+        out.push(h('section', { 'class': 'fw-card' }, [h('h2', { 'class': 'fw-h2', text: 'My tickets' }), earned.length || used.length ? earned.concat(used).map(function (t) { return ticketCard(t, false); }) : h('p', { 'class': 'fw-muted', style: 'margin:0', text: 'No tickets yet.' })]));
+        out.push(h('section', { 'class': 'fw-card' }, [h('h2', { 'class': 'fw-h2', text: 'My tokens' }), ledgerList(8)]));
+        return out;
+      }
+      function render() {
+        var n = names(o.skin);
+        var body = st.view === 'pick' ? viewPick(n) : st.view === 'ticket' ? viewTicket() : viewMain(n);
+        return h('div', { 'class': 'fw-page fw-wallet' }, body);
+      }
+      var base = makeMount(el, gpWrap(render));
+      m.update = base.update;
+      return { update: base.update, destroy: base.destroy };
+    };
+    /** 1.5: the Market is closed: the same tokens-and-rewards panel as the wallet. */
+    FW.mountMarket = function (el, o) { return FW.mountWallet(el, o); };
+    /** 1.5: progress to the cheapest reward, in tokens. */
+    FW.mountGoal = function (el, o) {
+      o = o || {};
+      var base = makeMount(el, function () {
+        if (FW.player && FW.player.mode() !== 'kid') return null;
+        var r = FW.rewards() || {};
+        var list = (r.list || []).slice().sort(function (x, y) { return (x.price || 6) - (y.price || 6); });
+        if (!r.enabled || !list.length) return null;
+        var rw = list[0], price = rw.price || 6, bal = FW.tokens().balance, have = Math.min(bal, price);
+        return h('div', { 'class': 'fw-card fw-goal', 'data-goal': rw.id }, [
+          h('div', { 'class': 'fw-small' }, [(rw.emoji || '\uD83C\uDF81') + ' ', h('b', { text: rw.text }), ' \u00b7 \uD83E\uDE99 ' + have + '/' + price]),
+          h('div', { 'class': 'fw-bar', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': String(price), 'aria-valuenow': String(have) }, [h('span', { style: 'width:' + Math.round((100 * have) / price) + '%' })])
+        ]);
+      }, { cls: 'fw-inline' });
+      return { update: base.update, destroy: base.destroy };
+    };
+    /** 1.5: the PIN corner: rewards (in tokens), weekly cap, tickets, token adjustments, this week, the token ledger. */
+    FW.mountParent = function (el, o) {
+      o = o || {};
+      var st = { rd: null, adj: { amount: '', reason: '' }, msg: {} };
+      var base;
+      function go(patch) { for (var k in patch) st[k] = patch[k]; base.update(); }
+      function draft() {
+        if (!st.rd) { var r = FW.rewards() || {}; st.rd = { weeklyCap: r.weeklyCap, list: (r.list || []).map(function (x) { return { id: x.id, emoji: x.emoji, text: x.text, price: x.price }; }) }; }
+        return st.rd;
+      }
+      function render() {
+        var d = draft();
+        var rows = d.list.map(function (x, i) {
+          return h('div', { 'class': 'fw-row', 'data-reward': x.id, style: 'margin:0 0 8px' }, [
+            h('input', { 'class': 'fw-input', value: x.emoji, maxlength: '4', style: 'width:4em', 'aria-label': 'Emoji', key: 're-' + i, oninput: function (e) { x.emoji = e.target.value; } }),
+            h('input', { 'class': 'fw-input', value: x.text, maxlength: '80', style: 'flex:1 1 12em', 'aria-label': 'Reward', key: 'rt-' + i, oninput: function (e) { x.text = e.target.value; } }),
+            h('label', { 'class': 'fw-small' }, [h('input', { 'class': 'fw-input', type: 'number', min: '1', max: '100', value: String(x.price), style: 'width:5em', 'aria-label': 'Price in tokens', key: 'rp-' + i, oninput: function (e) { x.price = Number(e.target.value); } }), ' \uD83E\uDE99']),
+            btn('\u00d7', function () { d.list.splice(i, 1); base.update(); }, { label: 'Remove reward', key: 'rx-' + i })
+          ]);
+        });
+        var tix = (FW.tickets() || []).filter(function (t) { return t.status !== 'used'; });
+        var wk = FW.timeWeek(0);
+        return h('div', { 'class': 'fw-page fw-page-wide fw-parent' }, [
+          o.onClose ? h('div', { 'class': 'fw-row', style: 'justify-content:flex-end' }, [btn('Close', function () { o.onClose(); }, { key: 'p-close' })]) : null,
+          h('section', { 'class': 'fw-card', 'data-sec': 'rewards' }, [h('h2', { 'class': 'fw-h2', text: 'Rewards (in tokens)' }), rows,
+            d.list.length < 8 ? btn('+ Add a reward', function () { d.list.push({ id: 'r' + Date.now().toString(36), emoji: '\uD83C\uDF81', text: 'New reward', price: 6 }); base.update(); }, { key: 'r-add' }) : null,
+            h('label', { 'class': 'fw-small', style: 'display:block;margin:10px 0' }, ['Tickets per week: ', h('input', { 'class': 'fw-input', type: 'number', min: '0', max: '14', value: String(d.weeklyCap), style: 'width:5em', key: 'r-cap', oninput: function (e) { d.weeklyCap = Number(e.target.value); } })]),
+            btn('Save rewards', function () { FW.saveRewards({ weeklyCap: d.weeklyCap, list: d.list.map(function (x) { return { id: x.id, emoji: x.emoji, text: x.text, price: x.price, cost: Math.max(1, Math.min(5, Math.ceil((Number(x.price) || 6) / 6))) }; }) }); st.rd = null; go({ msg: { rewards: 'Saved.' } }); }, { cls: 'fw-btn-primary', key: 'r-save' }),
+            st.msg.rewards ? h('p', { 'class': 'fw-line', text: st.msg.rewards }) : null]),
+          h('section', { 'class': 'fw-card', 'data-sec': 'tickets' }, [h('h2', { 'class': 'fw-h2', text: 'Tickets waiting' }), tix.length ? tix.map(function (t) {
+            return h('div', { 'class': 'fw-row', 'data-ticket': t.id, style: 'margin:0 0 8px' }, [h('span', { text: (t.emoji || '\uD83C\uDF9F\uFE0F') + ' ' + (t.rewardText || '') }), btn('Mark as used', function () { FW.markUsed(t.id); base.update(); }, { key: 'tu-' + t.id })]);
+          }) : h('p', { 'class': 'fw-muted', style: 'margin:0', text: 'No tickets waiting.' })]),
+          h('section', { 'class': 'fw-card', 'data-sec': 'adjust' }, [h('h2', { 'class': 'fw-h2', text: 'Give or take tokens' }), h('div', { 'class': 'fw-row' }, [
+            h('input', { 'class': 'fw-input', type: 'number', value: st.adj.amount, placeholder: '+2 or -2', style: 'width:7em', 'aria-label': 'Tokens', key: 'a-n', oninput: function (e) { st.adj.amount = e.target.value; } }),
+            h('input', { 'class': 'fw-input', value: st.adj.reason, placeholder: 'Why', style: 'flex:1 1 12em', 'aria-label': 'Reason', key: 'a-r', oninput: function (e) { st.adj.reason = e.target.value; } }),
+            btn('Save', function () { var ok = FW.adjustTokens(Number(st.adj.amount), st.adj.reason); go({ adj: { amount: '', reason: '' }, msg: { adjust: ok ? 'Done.' : 'Enter an amount and a reason.' } }); }, { cls: 'fw-btn-primary', key: 'a-save' })]),
+            st.msg.adjust ? h('p', { 'class': 'fw-line', text: st.msg.adjust }) : null]),
+          h('section', { 'class': 'fw-card', 'data-sec': 'week' }, [h('h2', { 'class': 'fw-h2', text: 'This week: ' + wk.minutes + ' min \u00b7 \uD83E\uDE99 ' + wk.tokens }),
+            h('table', { 'class': 'fw-table' }, [h('tbody', null, wk.days.map(function (x) { return h('tr', null, [h('td', { style: 'text-align:left', text: x.day }), h('td', { text: x.minutes + ' min' }), h('td', { text: '\uD83E\uDE99 ' + x.tokens })]); }))])]),
+          h('section', { 'class': 'fw-card', 'data-sec': 'ledger' }, [h('h2', { 'class': 'fw-h2', text: 'Token ledger' }), ledgerList(20)])
+        ]);
+      }
+      base = makeMount(el, render);
+      return { update: base.update, destroy: base.destroy };
+    };
+    /** 1.5: cosmetics are gone: apps get the defaults (null) for every slot. */
+    FW.applyEquipped = function (handlers) {
+      handlers = handlers || {};
+      SLOTS.forEach(function (sl) { var fn = handlers['set' + sl.charAt(0).toUpperCase() + sl.slice(1)]; if (typeof fn === 'function') { try { fn(null); } catch (e) {} } });
+      return function () {};
     };
   }
 

@@ -404,5 +404,27 @@ button.grow:hover{background:#fff3d6}button.grow:active{background:#f6e3b4}
 .fw-overlay[aria-label^="Grown-up player"] .fw-gp-note,.fw-overlay[aria-label^="Grown-up player"] p,.fw-overlay[aria-label^="Grown-up player"] li,.fw-overlay[aria-label^="Grown-up player"] .fw-tbar,.fw-overlay[aria-label^="Grown-up player"] .fw-tbox span,.fw-overlay[aria-label^="Grown-up player"] .fw-tmin{font-size:20px!important;line-height:1.35!important}
 .fw-overlay[aria-label^="Grown-up player"] .fw-h2{font-size:24px!important}
 .fw-overlay[aria-label^="Grown-up player"] .fw-btn,.fw-overlay[aria-label^="Grown-up player"] input{min-height:52px!important;font-size:20px!important}
-/* view mode (his run on a grown-up device): one "View only" pill (the counter's) beside the banner; the module draws a second one in the today chip */
-#topbar .tb-today .fw-view-badge{display:none}
+/* ---------- v2.3 one path: Home = Today · Review · Play ---------- */
+.home23 .pathtiles{display:flex;flex-direction:column;gap:16px;max-width:640px;margin:18px auto 0}
+.home23 .pathtile{display:grid;grid-template-columns:72px 1fr;grid-template-rows:auto auto;align-items:center;column-gap:16px;min-height:104px;padding:14px 22px;text-align:left;border-radius:22px}
+.home23 .pathtile .ticon{grid-row:1/3;font-size:44px;display:flex;align-items:center;justify-content:center}
+.home23 .pathtile .ticon .ico svg{width:52px;height:52px}
+.home23 .pathtile .tlabel{font-size:32px;font-weight:900}
+.home23 .pathtile .tsub{font-size:20px;opacity:.9}
+@media (max-width:600px){.home23 .pathtile{min-height:96px;padding:12px 16px;grid-template-columns:56px 1fr}.home23 .pathtile .tlabel{font-size:28px}}
+.pathstory .pathsteps{list-style:none;padding:0;margin:12px auto;max-width:560px;text-align:left;display:flex;flex-direction:column;gap:10px}
+.pathstory .pathsteps li{display:flex;align-items:center;gap:12px;font-size:20px;background:rgba(255,255,255,.75);border-radius:14px;padding:8px 14px}
+.pathstory .pathsteps .pn{font-weight:900;font-size:22px;min-width:28px}
+.pathstory .pathsteps .pl{display:flex;flex-direction:column}
+.pathstory .pathsteps .ico svg{width:30px;height:30px}
+.pathdone .tokline{font-size:24px;font-weight:800;margin:12px 0;display:flex;align-items:center;justify-content:center;gap:8px}
+.pathdone .tokline .ico svg{width:30px;height:30px}
+.playhub .seg{display:flex;gap:0;justify-content:center;margin:4px auto 10px;max-width:420px}
+.playhub .seg .segb{flex:1;min-height:52px;font-size:20px;border-radius:0}
+.playhub .seg .segb:first-child{border-radius:16px 0 0 16px}.playhub .seg .segb:last-child{border-radius:0 16px 16px 0}
+.playhub .seg .segb.on{background:#2f6b3a;color:#fff}
+.recsw{display:flex;align-items:center;gap:10px;margin-top:12px}
+/* the wallet's Next up line on Done for today, at the family sizes (text >= 20 px, buttons >= 48 px) */
+.pathdone .nextup{margin:10px auto;font-size:20px}
+.pathdone .nextup .fw-muted,.pathdone .nextup .fw-btn,.pathdone .nextup a,.pathdone .nextup span{font-size:20px!important}
+.pathdone .nextup .fw-btn,.pathdone .nextup a{min-height:52px;display:inline-flex;align-items:center}

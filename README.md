@@ -1,8 +1,35 @@
 # Music Quest
 
 A calm, step-by-step music learning web app for a 9-year-old who takes piano lessons and plays the recorder.
-Version 2.2 adds the **Grown-up player** (below) and the family modules 1.4 (`family-wallet.js` 1.4.1, `family-sync.js`
-1.3.3). Version 2.1 ("Simple & clear") follows the family UI rules shared by all the family apps:
+
+## Version 2.3: one path (Today · Review · Play)
+His Home has exactly three big buttons and the same top bar (← · title · ⏱ Today chip · 🎁 tokens · ⚙ grown-ups):
+- **Today** (15 min): a short Hyrule story beat (with his next piano lesson and the recital or party countdown from the
+  lesson code), then 3 steps: (1) a technique warm-up — the scale from the lesson code, with a click and a timer;
+  (2) one chunk of his assigned piece in the Practice Coach (tips → slow with the click → record and listen → 3 clean
+  times); (3) one reading or rhythm drill — the next Learn step, up to and including its 4-of-5 check (a fail reteaches it
+  another way, as before). Then **Done for today** with the tokens earned today and the family's **Next up** link
+  (`FW.mountNextUp`). Today resumes where he stopped; a new local day starts a fresh one.
+- **Review**: the reading/rhythm memory checks that are due (1, 3 and 7 days after a unit is learned) and songs that are
+  due (his lesson pieces not played for 2 days, and songs under 3 stars not played for 3 days).
+- **Play**: graded songs over MIDI or the microphone, with a **Play / Watch** toggle. Watch = the song plays itself with a
+  moving cursor; it earns nothing. Play time counts toward tokens only after that day's Today is done.
+- **Tokens are the only reward** (`family-wallet.js` 1.5.0, tokens only; the app's `TOKENS_ONLY` flag): no shards,
+  rupees, Triforce, Market, cosmetics, Secret Treasures or Gold Skulltulas on his screens. Tokens come from learning time
+  (1 per 10 minutes, up to 6 a day). The 🎁 counter opens his tokens: today's plan, a reward from the parent's list, his
+  tickets. His saved shard/rupee balances and tickets are never touched (wallet 1.5 converts them once).
+- **Grown-ups corner** (⚙ + PIN): Who's playing, the lesson code, the Learn units table (mastery), rewards, family sync,
+  progress & privacy, and **Settings**: USB piano and microphone, sound and note names, the look (Hyrule / Starlit Grove),
+  and **Recorder (school)** (off by default; when on, recorder belts and recorder songs appear in Play).
+- **Archived** (unreachable from his screens; code kept behind `MQ.flags.KID_EXTRAS`, data untouched): ukulele, ocarina,
+  composer, My songs, free play, the classic v1 path, bosses, practice quest and classic home, the Learn list, My Lessons
+  and the 5-step practice plan screens, More, Treasure room and Market. A direct link to one of them opens Home.
+- Nothing he earned or learned is lost: the same keys (`musicQuest.v1`, the lesson code, recordings); today's state is one new
+  field inside his save (`todayPath`). The Grown-up player is unchanged and sees the same simplified app, everything open.
+
+## Before v2.3
+Version 2.2 added the **Grown-up player** (below) and the family modules 1.4 (`family-wallet.js` 1.4.1, `family-sync.js`
+1.3.3). Version 2.1 ("Simple & clear") followed the family UI rules shared by all the family apps:
 
 - **Home:** one big **Continue** (today's next step: Today's Practice Plan from the lesson code, then the next Learn
   step), three doors (**Learn: Read & Count**, **Play Songs**, **My Lessons**) and **More**.
@@ -120,6 +147,25 @@ fonts and preview-sized images) can be restored from a published dist and previe
 node tools/build.mjs` rebuilds the dist byte-for-byte. Tests live in `tests/` (`bash tests/run-all.sh`).
 
 ## Tests (headless Chromium via playwright-core + @sparticuz/chromium)
+- `node tests/path.mjs` — v2.3 at 1440×900 and 390×844: Home is exactly Today · Review · Play with the same top bar; Today end
+  to end (story → warm-up → Practice Coach chunk → drill → 4-of-5 check → Done with tokens; resume after a reload; a new local
+  day resets); Review (the +1 memory check appears the next local day, then back to Review; songs due); Play / Watch (Watch
+  never counts; Play counts only after Today); tokens only (a pass leaves shards, rupees, the wallet key and tickets
+  untouched; no Secret Treasures); every archived screen lands on Home; Recorder (school) off/on; a crawl of every control on
+  every kid screen (no control reaches an archived feature; no reward or archived words) and the controls table
+  (`MQ_CONTROLS_OUT`, ≤5 per screen).
+- `MQ_LIVE_DIST=<v2.2 dist> node tests/migrate23.mjs` — migration from storage made by the live v2.2 (units, classic path,
+  plan, minutes, a secret, shards/rupees, a pending ticket, a Grown-up copy): every old value survives, the only new field is
+  `todayPath`, wallet keys and tickets are byte-identical, and the memory check that came due shows in Review.
+- `MQ_DIST_BEFORE=<v2.2 dist> node tests/shots23.mjs` — before/after gallery of Home and every remaining kid screen.
+- v2.3 changes to older suites (archived features only): `home21` retired (the v2.1 Home was replaced; `path.mjs` covers the new
+  one); `reach` now lists the v2.3 features; `reload`, `midi`, `size`, `migrate`, `v2`, `v2mic`, `e2e` and `grownup-sync` open
+  the archived classic path / free play / My songs through the test-only switch `testExtras(page)` (never reachable by him);
+  `mic` turns on Recorder (school); `time13` counts MIDI minutes on the Today warm-up; `wallet`, `v2`, `midi`, `mic` and `sync` expect
+  tokens only (no shards, rupees or Gold Skulltula finds; the parent's adjust request adds tokens; a reward is claimed with tokens);
+  `sync` also checks that the Hub's lesson code feeds Today; `grownup` follows the archived Treasure/classic screens, tokens only
+  and wallet 1.5's single View-only pill. The family modules' older suites (wallet 1.2–1.4 behaviour) run on the legacy 1.4.1
+  copy (`tools/legacy-module-tests.sh`); wallet 1.5.0 is covered by its owner's suites in `vendor/family-sync/tests15`.
 - `node tests/grownup.mjs` — the Grown-up player at 1440×900 and 390×844: his keys, wallet, minutes and tokens stay
   byte-identical while the Grown-up plays a unit through the normal earning path; both runs survive switching; the PIN gate
   (a wrong PIN is refused) and one tap back; placement; every unit and belt open; no rewards shown; a grown-up device opens
