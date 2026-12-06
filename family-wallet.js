@@ -1,6 +1,26 @@
 /*!
- * family-wallet.js 1.3 — the Family Wallet shared by Math Arena, Language Quest, Code Quest and Music Quest.
+ * family-wallet.js 1.4 — the Family Wallet shared by Math Arena, Language Quest, Code Quest, Music Quest,
+ * Grammar & Spelling Quest and Security Quest.
  * Copy this file unchanged into every app (same origin, same localStorage). No dependencies, no framework, no network.
+ *
+ * 1.4.1 THE GROWN-UP PLAYER (ship with family-sync.js 1.3.2): a second player per app for the parent, apart from his run.
+ *   player.current() / mode() ('kid' | 'grownup' | 'view'), player.set('grownup', { pin }) (the family PIN on his laptop;
+ *   back to him is one tap; after 30 idle minutes his laptop returns to him by itself), player.key(k) -> k + '@gp',
+ *   player.db(name), player.storage(names), player.stats(), player.reportMastery(app, m). On a grown-up device apps open
+ *   as the grown-up and his run is view-only. Grown-up play earns nothing and never counts for him: earning calls do
+ *   nothing, time and lessons go to familyApps.gpStats.v1 (this device only, never synced). UI: the today chip and the
+ *   counter show the grown-up badge and minutes; mountPlayerSwitch(el, opts) is the PIN-gated switch.
+ *
+ * 1.4 SIX APPS (ship with family-sync.js 1.3; the data format is unchanged, so 1.3 data loads as is)
+ *   Registry: grammar (Grammar & Spelling Quest, shard "Scroll", path ../grammar-quest/) and security (Security Quest,
+ *     shard "Shield", path ../security-quest/) join math, language, code and music. LEGACY_APPS = the original four.
+ *   Triforce set: the default stays the original four. A set that includes a new app is also kept in
+ *     settings.appsInSetExtra / settings.perAppExtra, which older wallets keep (they drop unknown ids from appsInSet and
+ *     perApp on every write). splitSet(list) / splitPerApp(map) give the Hub's rewards.v1.wallet fields.
+ *   Time: minutes and tokens count every app in familyApps.time.v1 (all six, and any later app), so all apps count toward
+ *     the daily tokens. Days older than 63 are folded (before any older copy folds them at 70 with only four apps).
+ *   Safety: a shard total that an older family-sync merge failed to carry (an app it did not know) is restored from the
+ *     ledger (totals never go below what the ledger shows). setSettings writes nothing when nothing changes.
  *
  * 1.3 LEARNING TIME -> TOKENS (the reward currency; ship with family-sync.js 1.2)
  *   Time: startTracker(app, { isLearning }) counts seconds only while the tab is visible AND focused, there was real input
@@ -86,7 +106,7 @@
   // CORE: storage, the shared ledger (shards + rupees), earning rules, rewards, tickets, the market and the inventory.
   // ===================================================================================================================
   var VERSION = 1; // the data version of familyApps.wallet.v1
-  var MODULE_VERSION = '1.3.0';
+  var MODULE_VERSION = '1.4.1';
   var KEYS = {
     wallet: 'familyApps.wallet.v1',
     inventory: 'familyApps.inventory.v1',
@@ -95,6 +115,8 @@
     time: 'familyApps.walletTime.v1', // active minutes per app per local day (small; written while he learns)
     timeLog: 'familyApps.time.v1', // 1.3: seconds per device x local day x app (the source of minutes and tokens)
     tokens: 'familyApps.tokens.v1', // 1.3: token operations (ticket spends, grown-up adjustments, notes) + start day
+    player: 'familyApps.player.v1', // 1.4.1: who plays on this device ('kid' | 'grownup'); this device only
+    gpStats: 'familyApps.gpStats.v1', // 1.4.1: the grown-up player's own time and lessons; this device only
   };
   // The apps registry (generic over N apps). piece: 'triangle' (a Triforce piece) or 'note' (the Ocarina note).
   var APP_INFO = {
@@ -102,14 +124,26 @@
     language: { name: 'Language Quest', shard: 'Courage', color: '#3fa34d', path: '../language-quest/', piece: 'triangle' },
     code: { name: 'Code Quest', shard: 'Power', color: '#d9534f', path: '../code-quest/', piece: 'triangle' },
     music: { name: 'Music Quest', shard: 'Song', color: '#3b7dd8', path: '../music-quest/', piece: 'note' },
+    grammar: { name: 'Grammar & Spelling Quest', shard: 'Scroll', color: '#8a5cc7', path: '../grammar-quest/', piece: 'scroll' }, // 1.4
+    security: { name: 'Security Quest', shard: 'Shield', color: '#2a9d8f', path: '../security-quest/', piece: 'shield' }, // 1.4
   };
   var APPS = Object.keys(APP_INFO);
+  var LEGACY_APPS = ['math', 'language', 'code', 'music']; // the apps every older wallet knows (1.0-1.3)
+  var PIECES = { triangle: 1, note: 1, scroll: 1, shield: 1 };
+  var APP_ID_RE = /^[a-z][a-z0-9-]{1,20}$/;
+  function isLegacy(a) {
+    return LEGACY_APPS.indexOf(a) >= 0;
+  }
+  /** Any app id that may appear in shared data (registered or not), never 'rupees' / 'family' / 'tokens' / day fields. */
+  function looksLikeApp(a) {
+    return typeof a === 'string' && APP_ID_RE.test(a) && a !== 'rupees' && a !== 'family' && a !== 'tokens' && a !== 'done' && a !== 'rep' && a !== 'other';
+  }
   var ANY_PER_APP = 3; // any mode: a full set costs 3 shards per app in the set
   /** Add another app to the registry (a future app); ids are short lowercase words. */
   function registerApp(id, info) {
     info = info || {};
-    if (!/^[a-z][a-z0-9-]{1,20}$/.test(String(id)) || APP_INFO[id] || id === 'rupees' || id === 'family') return false;
-    APP_INFO[id] = { name: String(info.name || id), shard: String(info.shard || 'Shard'), color: info.color || '#888888', path: info.path || '../' + id + '/', piece: info.piece === 'note' ? 'note' : 'triangle' };
+    if (!APP_ID_RE.test(String(id)) || APP_INFO[id] || !looksLikeApp(String(id))) return false;
+    APP_INFO[id] = { name: String(info.name || id), shard: String(info.shard || 'Shard'), color: info.color || '#888888', path: info.path || '../' + id + '/', piece: PIECES[info.piece] ? info.piece : 'triangle' };
     APPS.push(id);
     return true;
   }
@@ -120,7 +154,7 @@
   var DEFAULT_SETTINGS = {
     mode: 'balanced', // 'balanced': perApp shards from EACH app in the set make one full set; 'any': anyCost shards from any of them
     appsInSet: ['math', 'language', 'code', 'music'],
-    perApp: { math: 3, language: 3, code: 3, music: 3 },
+    perApp: { math: 3, language: 3, code: 3, music: 3, grammar: 3, security: 3 },
     anyCost: 12, // always 3 x the number of apps in the set (derived)
     minutesPerShard: 10,
     dailyTimeCap: 6,
@@ -143,7 +177,7 @@
   ];
 
   // ---------- environment (tests and hosts can swap storage and the clock) ----------
-  var env = { storage: null, now: null, app: null };
+  var env = { storage: null, now: null, app: null, sync: null, checkPin: null };
   var memData = {};
   var memStore = {
     getItem: function (k) {
@@ -261,10 +295,20 @@
     var out = {};
     for (var k in s) out[k] = s[k]; // keep fields another app may add
     out.mode = s.mode === 'any' ? 'any' : 'balanced';
-    var set = Array.isArray(s.appsInSet) ? s.appsInSet.filter(function (a, i, arr) { return isApp(a) && arr.indexOf(a) === i; }) : d.appsInSet.slice();
+    // 1.4: the set = appsInSet + appsInSetExtra (older wallets drop the new apps from appsInSet but keep appsInSetExtra)
+    var want = (Array.isArray(s.appsInSet) ? s.appsInSet : d.appsInSet).concat(Array.isArray(s.appsInSetExtra) ? s.appsInSetExtra : []);
+    var set = APPS.filter(function (a) { return want.indexOf(a) >= 0; });
     out.appsInSet = set.length ? set : d.appsInSet.slice();
+    out.appsInSetExtra = out.appsInSet.filter(function (a) { return !isLegacy(a); });
     out.perApp = {};
-    for (var i = 0; i < APPS.length; i++) out.perApp[APPS[i]] = clampInt(s.perApp && s.perApp[APPS[i]], 0, 10, d.perApp[APPS[i]] == null ? 3 : d.perApp[APPS[i]]);
+    out.perAppExtra = {};
+    var px = s.perAppExtra && typeof s.perAppExtra === 'object' ? s.perAppExtra : {};
+    for (var i = 0; i < APPS.length; i++) {
+      var ap = APPS[i];
+      var raw = !isLegacy(ap) && px[ap] != null ? px[ap] : s.perApp && s.perApp[ap];
+      out.perApp[ap] = clampInt(raw, 0, 10, d.perApp[ap] == null ? 3 : d.perApp[ap]);
+      if (!isLegacy(ap)) out.perAppExtra[ap] = out.perApp[ap];
+    }
     out.anyCost = ANY_PER_APP * out.appsInSet.length;
     out.minutesPerShard = clampInt(s.minutesPerShard, 1, 60, d.minutesPerShard);
     out.dailyTimeCap = clampInt(s.dailyTimeCap, 0, 24, d.dailyTimeCap);
@@ -303,8 +347,24 @@
       var x = src[key] || {};
       t[key] = { earned: Math.max(0, Number(x.earned) || 0), spent: Math.max(0, Number(x.spent) || 0) };
     }
-    w.totals = t;
     w.events = Array.isArray(v.events) ? v.events.filter(function (e) { return e && typeof e === 'object'; }) : [];
+    // 1.4: an older family-sync merge adds another laptop's events for an app it does not know without adding them to
+    // that app's total. The ledger keeps those events, so a newer app's total never goes below what its ledger shows.
+    var led = {};
+    for (var li = 0; li < w.events.length; li++) {
+      var le = w.events[li];
+      if (le.kind === 'rupee' || le.kind === 'buy' || !looksLikeApp(le.app) || isLegacy(le.app)) continue;
+      var lamt = Math.round(Number(le.amount) || 0);
+      var lx = led[le.app] || (led[le.app] = { earned: 0, spent: 0 });
+      if (lamt >= 0) lx.earned += lamt;
+      else lx.spent += -lamt;
+    }
+    for (var la in led) {
+      var lt = t[la] || (t[la] = { earned: 0, spent: 0 });
+      if (led[la].earned > lt.earned) lt.earned = led[la].earned;
+      if (led[la].spent > lt.spent) lt.spent = led[la].spent;
+    }
+    w.totals = t;
     w.migrated = v.migrated && typeof v.migrated === 'object' ? v.migrated : {};
     w.updatedAt = v.updatedAt || null;
     return w;
@@ -375,17 +435,49 @@
     return load().settings;
   }
   function setSettings(patch) {
-    return updateWallet(function (w) {
+    var same = false;
+    var res = updateWallet(function (w) {
       var merged = {};
       for (var k in w.settings) merged[k] = w.settings[k];
       for (var p in patch || {}) merged[p] = patch[p];
       if (patch && patch.perApp) merged.perApp = Object.assign({}, w.settings.perApp, patch.perApp);
-      if (patch && patch.appsInSet) merged.appsInSet = patch.appsInSet.slice();
+      if (patch && (patch.perApp || patch.perAppExtra)) {
+        // 1.4: a per-app number for a new app also goes to perAppExtra (the copy older wallets keep)
+        merged.perAppExtra = Object.assign({}, w.settings.perAppExtra, patch.perAppExtra || {});
+        for (var pa in patch.perApp || {}) if (isApp(pa) && !isLegacy(pa)) merged.perAppExtra[pa] = patch.perApp[pa];
+      }
+      if (patch && Array.isArray(patch.appsInSet)) {
+        // 1.4: appsInSet is the whole set (family-sync 1.3 adds the members an older Hub does not know about)
+        merged.appsInSet = patch.appsInSet.concat(Array.isArray(patch.appsInSetExtra) ? patch.appsInSetExtra : []);
+        merged.appsInSetExtra = merged.appsInSet.filter(function (a) { return isApp(a) && !isLegacy(a); });
+      } else if (patch && Array.isArray(patch.appsInSetExtra)) {
+        merged.appsInSet = w.settings.appsInSet.filter(isLegacy).concat(patch.appsInSetExtra);
+        merged.appsInSetExtra = patch.appsInSetExtra.slice();
+      }
       if (patch && patch.points) merged.points = Object.assign({}, w.settings.points, patch.points);
       if (patch && patch.rupees) merged.rupees = Object.assign({}, w.settings.rupees, patch.rupees);
-      w.settings = normSettings(merged);
+      var next = normSettings(merged);
+      // 1.4: nothing changed = nothing written (no wallet churn when a setting is applied again)
+      if (JSON.stringify(next) === JSON.stringify(w.settings) && rawGet(KEYS.wallet) != null) {
+        same = true;
+        return false;
+      }
+      w.settings = next;
       return true;
     });
+    return same ? true : res;
+  }
+
+  /** 1.4: the Hub's rewards.v1.wallet form of a set: { appsInSet: the original four's part, appsInSetExtra: the rest }. */
+  function splitSet(list) {
+    var all = APPS.filter(function (a) { return (list || []).indexOf(a) >= 0; });
+    return { appsInSet: all.filter(isLegacy), appsInSetExtra: all.filter(function (a) { return !isLegacy(a); }) };
+  }
+  /** 1.4: { perApp: the original four, perAppExtra: the newer apps } (older wallets keep perAppExtra as it is). */
+  function splitPerApp(map) {
+    var out = { perApp: {}, perAppExtra: {} };
+    for (var i = 0; i < APPS.length; i++) if (map && map[APPS[i]] != null) (isLegacy(APPS[i]) ? out.perApp : out.perAppExtra)[APPS[i]] = clampInt(map[APPS[i]], 0, 10, 3);
+    return out;
   }
 
   // ---------- today / week helpers over the ledger ----------
@@ -461,6 +553,7 @@
    */
   function earn(app, kind, amount, reason, opts) {
     opts = opts || {};
+    if (gpMode() !== 'kid') return { granted: 0, why: gpMode() === 'grownup' ? 'grownup' : 'view-only' }; // 1.4.1
     if (!isApp(app) || !SHARD_KINDS[kind]) return { granted: 0, why: 'invalid' };
     amount = Math.round(Number(amount) || 0);
     if (amount <= 0) return { granted: 0, why: 'invalid' };
@@ -514,6 +607,7 @@
   /** Shared rupees (kind 'rupee'), from any app's earning moments. */
   function earnRupees(app, amount, reason, opts) {
     opts = opts || {};
+    if (gpMode() !== 'kid') return 0; // 1.4.1
     amount = Math.round(Number(amount) || 0);
     if (!isApp(app) || amount <= 0) return 0;
     if (!opts.always && guessing(app)) return 0;
@@ -566,7 +660,7 @@
   }
   /** Release banked shards now if any are due (apps may call this at start; writes only when something is released). */
   function releaseBanked(app) {
-    if (!isApp(app)) return 0;
+    if (!isApp(app) || gpMode() !== 'kid') return 0;
     var w0 = load();
     if (!hasDueBank(w0, app, dayKey(now()))) return 0;
     var got = updateWallet(function (w) { var n = releaseBankIn(w, app); if (n) triforceDayCheck(w, app, dayKey(now())); return n || false; });
@@ -580,6 +674,11 @@
    */
   function earnOnce(app, onceId, shards, label) {
     var res = { paid: 0, banked: 0, reason: null };
+    if (gpMode() !== 'kid') { // 1.4.1: the grown-up player earns nothing; a new item counts in the grown-up's own stats
+      if (gpMode() === 'grownup') gpCount(app, 'n');
+      res.reason = gpMode() === 'grownup' ? 'grownup' : 'view-only';
+      return res;
+    }
     if (!isApp(app) || onceId == null || String(onceId) === '') { res.reason = 'invalid'; return res; }
     var id = String(onceId).slice(0, 120);
     shards = Math.max(0, Math.min(20, Math.round(Number(shards) || 0)));
@@ -621,6 +720,7 @@
   }
   /** Rupees only for the first correct answer on itemId within 30 days (per app; at most 5,000 ids remembered). */
   function rupeesOnce(app, itemId, rupees, label) {
+    if (gpMode() !== 'kid') return 0; // 1.4.1
     if (!isApp(app) || itemId == null || String(itemId) === '') return 0;
     rupees = Math.max(0, Math.min(100, Math.round(Number(rupees) || 0)));
     if (!rupees || guessing(app)) return 0;
@@ -674,6 +774,7 @@
   }
   /** Finished a unit of work (a quest, lesson, mission, build...): +2 shards and +10 rupees by default. */
   function finishUnit(app, reason, ref) {
+    if (gpMode() !== 'kid') { if (gpMode() === 'grownup') gpCount(app, 'l'); return { granted: 0, why: gpMode() === 'grownup' ? 'grownup' : 'view-only' }; } // 1.4.1
     releaseBanked(app);
     var s = settings();
     var r = earn(app, 'progress', s.points.unit, reason || 'Finished a lesson', { tag: 'unit', ref: ref });
@@ -682,6 +783,7 @@
   }
   /** Beat a boss, guardian or temple: +3 shards and +25 rupees by default. */
   function beatBoss(app, reason, ref) {
+    if (gpMode() !== 'kid') { if (gpMode() === 'grownup') gpCount(app, 'l'); return { granted: 0, why: gpMode() === 'grownup' ? 'grownup' : 'view-only' }; } // 1.4.1
     releaseBanked(app);
     var s = settings();
     var r = earn(app, 'progress', s.points.boss, reason || 'Beat a boss', { tag: 'boss', ref: ref });
@@ -701,7 +803,7 @@
    * a correct answer earns +1 rupee, at most 20 per lesson (lessonId names the lesson, quest or round).
    */
   function answer(app, correct, lessonId) {
-    if (!isApp(app)) return 0;
+    if (!isApp(app) || gpMode() !== 'kid') return 0; // 1.4.1: no rupees for the grown-up player
     var s = settings();
     var t = now();
     if (!correct) {
@@ -737,6 +839,10 @@
   /** Add active learning time; every minutesPerShard minutes earn a time shard (dailyTimeCap a day). */
   function tickActive(app, ms, opts) {
     if (!isApp(app)) return 0;
+    if (gpMode() !== 'kid') { // 1.4.1: the grown-up's time goes to the grown-up's own stats, never to his minutes or tokens
+      if (gpMode() === 'grownup') gpTick(app, Math.min(Number(ms) || 0, 120000), opts && opts.at != null ? Number(opts.at) : now());
+      return 0;
+    }
     ms = Math.min(Number(ms) || 0, 120000); // one tick never adds more than two minutes (sleep / resume guard)
     if (ms <= 0 || guessing(app)) return 0;
     var at = opts && opts.at != null ? Number(opts.at) : now();
@@ -861,7 +967,7 @@
   var DEV_KEY = 'familyApps.device.v1';
   var LEASE_KEY = 'familyApps.timeLease.v1';
   var SYNC_CFG = 'familyApps.sync.v1';
-  var TIME_DAYS = 70;
+  var TIME_DAYS = 63; // 1.4: fold before older copies (70 days, four apps) can fold a day without the newer apps
   var EPOCH_DAY = '2000-01-01';
   var TOKEN_DEFAULTS = { perMinutes: 10, dailyMax: 6, ticketPrice: 6, goalMin: 20, take: 2, triforceTokens: 6, dailyGoalMinutes: 60 };
   function defaultMissed() {
@@ -962,8 +1068,17 @@
     var out = {};
     var tot = 0;
     var lg = legacy && legacy.days && legacy.days[day];
-    for (var i = 0; i < APPS.length; i++) {
-      var a = APPS[i];
+    // 1.4: every app in the log counts (the six apps, and any later app an older copy of this file does not know yet)
+    var list = APPS.slice();
+    var extra = [];
+    for (var id0 in log.devices) {
+      var x0 = log.devices[id0].days[day];
+      if (x0) for (var k0 in x0) if (list.indexOf(k0) < 0 && extra.indexOf(k0) < 0 && looksLikeApp(k0) && Number(x0[k0]) > 0) extra.push(k0);
+    }
+    if (lg) for (var k1 in lg) if (list.indexOf(k1) < 0 && extra.indexOf(k1) < 0 && looksLikeApp(k1) && Number(lg[k1]) > 0) extra.push(k1);
+    list = list.concat(extra.sort());
+    for (var i = 0; i < list.length; i++) {
+      var a = list[i];
       var sum = 0;
       for (var id in log.devices) {
         var x = log.devices[id].days[day];
@@ -978,14 +1093,21 @@
   /** Whole minutes per app that add up to floor(total seconds / 60) (largest remainder), so every table sums. */
   function splitMinutes(appsSec) {
     var tot = 0, out = {}, rest = [];
-    for (var i = 0; i < APPS.length; i++) {
-      var sec = Math.max(0, Number(appsSec[APPS[i]]) || 0);
+    var secs = {};
+    var keys = APPS.slice();
+    for (var a0 in appsSec || {}) {
+      if (APPS.indexOf(a0) >= 0) continue;
+      if (Number(appsSec[a0]) > 0) secs.other = (secs.other || 0) + Number(appsSec[a0]); // 1.4: a later app, not known here yet
+    }
+    if (secs.other) keys.push('other');
+    for (var i = 0; i < keys.length; i++) {
+      var sec = Math.max(0, Number(keys[i] === 'other' ? secs.other : appsSec[keys[i]]) || 0);
       tot += sec;
-      out[APPS[i]] = Math.floor(sec / 60);
-      rest.push({ a: APPS[i], r: sec % 60 });
+      out[keys[i]] = Math.floor(sec / 60);
+      rest.push({ a: keys[i], r: sec % 60 });
     }
     var left = Math.floor(tot / 60);
-    for (var j = 0; j < APPS.length; j++) left -= out[APPS[j]];
+    for (var j = 0; j < keys.length; j++) left -= out[keys[j]];
     rest.sort(function (x, y) { return y.r - x.r; });
     for (var k = 0; k < rest.length && left > 0; k++, left--) out[rest[k].a]++;
     return out;
@@ -1513,6 +1635,7 @@
   }
   /** Can he claim this reward now? why: 'ok' | 'short' | 'cap' (weekly ticket cap) | 'off' | 'unknown'. 1.3: tokens. */
   function canClaim(rewardId) {
+    if (gpMode() !== 'kid') return { ok: false, why: gpMode() === 'grownup' ? 'grownup' : 'view-only', need: { tokens: priceFor(rewardId) }, missing: {} }; // 1.4.1
     var r = rewards();
     var item = r.list.filter(function (x) { return x.id === rewardId; })[0];
     var price = item ? item.price : tokenSettings().ticketPrice;
@@ -1649,6 +1772,7 @@
   function migrateApp(app, opts) {
     opts = opts || {};
     if (!isApp(app)) return null;
+    if (gpMode() !== 'kid') return { rupees: 0, tokens: 0, owned: 0 }; // 1.4.1
     var moved = { rupees: 0, tokens: 0, owned: 0 };
     var rupees = Math.max(0, Math.round(Number(opts.rupees) || 0));
     var tokens = Math.max(0, Math.round(Number(opts.tokens) || 0));
@@ -1879,6 +2003,7 @@
   }
   /** Buy an item with shared rupees. why: 'ok' | 'owned' | 'short' | 'unknown'. */
   function buy(id) {
+    if (gpMode() !== 'kid') return { ok: false, why: gpMode() === 'grownup' ? 'grownup' : 'view-only' }; // 1.4.1: his rupees, his Market
     var it = itemById(id);
     if (!it) return { ok: false, why: 'unknown' };
     if (owns(id)) return { ok: false, why: 'owned' };
@@ -1903,6 +2028,7 @@
     return { ok: true, why: 'ok' };
   }
   function equip(slot, id) {
+    if (gpMode() !== 'kid') return false; // 1.4.1
     if (id != null) {
       var it = itemById(id);
       if (!it || it.slot !== slot || !owns(id)) return false;
@@ -1914,6 +2040,7 @@
     });
   }
   function setGoal(id) {
+    if (gpMode() !== 'kid') return false; // 1.4.1
     if (id != null && (!itemById(id) || owns(id))) return false;
     return updateInventory(function (inv) {
       if (inv.goal === (id || null)) return false;
@@ -1954,39 +2081,238 @@
   // ---------- words per look ----------
   var NAMES = {
     hyrule: {
-      triforce: 'Triforce', triforces: 'Triforces', shard: { math: 'Wisdom', language: 'Courage', code: 'Power', music: 'Song' },
+      triforce: 'Triforce', triforces: 'Triforces', shard: { math: 'Wisdom', language: 'Courage', code: 'Power', music: 'Song', grammar: 'Scroll', security: 'Shield' },
       rupee: 'rupee', rupees: 'rupees', market: 'Hyrule Market', room: "Hero's Room", wallet: 'Treasure Wallet',
       secrets: 'House of Skulltula', goal: 'Saving for', claim: 'Claim a reward', ticket: 'Reward Ticket',
       showGrownUp: 'Show a grown-up!', affordable: 'You can afford',
-      hint: { math: 'Earn some Wisdom in Math Arena next!', language: 'Earn some Courage in Language Quest next!', code: 'Earn some Power in Code Quest next!', music: 'Earn a Song in Music Quest next!' },
+      hint: { math: 'Earn some Wisdom in Math Arena next!', language: 'Earn some Courage in Language Quest next!', code: 'Earn some Power in Code Quest next!', music: 'Earn a Song in Music Quest next!', grammar: 'Earn a Scroll in Grammar & Spelling Quest next!', security: 'Earn a Shield in Security Quest next!' },
     },
     grove: {
-      triforce: 'Star Crown', triforces: 'Star Crowns', shard: { math: 'Wisdom', language: 'Courage', code: 'Power', music: 'Song' },
+      triforce: 'Star Crown', triforces: 'Star Crowns', shard: { math: 'Wisdom', language: 'Courage', code: 'Power', music: 'Song', grammar: 'Scroll', security: 'Shield' },
       rupee: 'gem', rupees: 'gems', market: 'Grove Market', room: 'Treehouse', wallet: 'Treasure Pouch',
       secrets: 'The Beetle Burrow', goal: 'Saving for', claim: 'Claim a reward', ticket: 'Reward Ticket',
       showGrownUp: 'Show a grown-up!', affordable: 'You can afford',
-      hint: { math: 'Grow some Wisdom in Math Arena next!', language: 'Grow some Courage in Language Quest next!', code: 'Grow some Power in Code Quest next!', music: 'Grow a Song in Music Quest next!' },
+      hint: { math: 'Grow some Wisdom in Math Arena next!', language: 'Grow some Courage in Language Quest next!', code: 'Grow some Power in Code Quest next!', music: 'Grow a Song in Music Quest next!', grammar: 'Grow a Scroll in Grammar & Spelling Quest next!', security: 'Grow a Shield in Security Quest next!' },
     },
     classic: {
-      triforce: 'Trophy', triforces: 'Trophies', shard: { math: 'Math', language: 'Language', code: 'Code', music: 'Music' },
+      triforce: 'Trophy', triforces: 'Trophies', shard: { math: 'Math', language: 'Language', code: 'Code', music: 'Music', grammar: 'Grammar', security: 'Security' },
       rupee: 'gem', rupees: 'gems', market: 'Market', room: 'Trophy Room', wallet: 'Treasure Wallet',
       secrets: 'The Star Vault', goal: 'Saving for', claim: 'Claim a reward', ticket: 'Reward Ticket',
       showGrownUp: 'Show a grown-up!', affordable: 'You can afford',
-      hint: { math: 'Do some Math Arena next!', language: 'Do some Language Quest next!', code: 'Do some Code Quest next!', music: 'Do some Music Quest next!' },
+      hint: { math: 'Do some Math Arena next!', language: 'Do some Language Quest next!', code: 'Do some Code Quest next!', music: 'Do some Music Quest next!', grammar: 'Do some Grammar & Spelling Quest next!', security: 'Do some Security Quest next!' },
     },
   };
   function names(skin) {
     return NAMES[skin] || NAMES.hyrule;
   }
 
+  // =================================================================================================================
+  // 1.4.1: THE GROWN-UP PLAYER. A second player per app for the parent, completely apart from his run.
+  //   familyApps.player.v1 (this device only, never synced): { v:1, player:'kid'|'grownup', at, last }. Default: the
+  //   grown-up on a grown-up device (family-sync role 'grownup'), else the kid. On his laptop the switch to the grown-up
+  //   needs the family PIN, back is one tap, and after 30 idle minutes the laptop returns to him by itself. On a grown-up
+  //   device his run is view-only. The grown-up's app keys: key(k) = k + '@gp' (IndexedDB: db(name) = name + '@gp').
+  //   Grown-up play earns nothing and never counts for him: time and lessons go to familyApps.gpStats.v1 (this device).
+  // =================================================================================================================
+  var GP_SUFFIX = '@gp';
+  var GP_IDLE_MS = 30 * 60000;
+  function deviceRole() {
+    var c = readJSON(SYNC_CFG);
+    return c && (c.role === 'grownup' || c.role === 'kid') ? c.role : null;
+  }
+  function readPlayer() {
+    var v = readJSON(KEYS.player);
+    return v && typeof v === 'object' ? v : null;
+  }
+  function playerNow() {
+    var role = deviceRole();
+    var v = readPlayer();
+    var p = v && (v.player === 'grownup' || v.player === 'kid') ? v.player : role === 'grownup' ? 'grownup' : 'kid';
+    if (p === 'grownup' && role !== 'grownup' && v && now() - (Number(v.last) || timeOf(v.at)) > GP_IDLE_MS) p = 'kid'; // his laptop returns to him
+    return p;
+  }
+  /** 'kid' (his run), 'grownup' (the grown-up's own run) or 'view' (his run, view-only, on a grown-up device). */
+  function gpMode() {
+    return playerNow() === 'grownup' ? 'grownup' : deviceRole() === 'grownup' ? 'view' : 'kid';
+  }
+  function touchPlayer() {
+    var v = readPlayer();
+    if (v && v.player === 'grownup' && now() - (Number(v.last) || 0) > 30000) {
+      v.last = now();
+      writeJSON(KEYS.player, v);
+    }
+  }
+  function readGp() {
+    var v = readJSON(KEYS.gpStats);
+    var o = v && typeof v === 'object' ? v : {};
+    return { v: 1, days: o.days && typeof o.days === 'object' ? o.days : {}, mastery: o.mastery && typeof o.mastery === 'object' ? o.mastery : {} };
+  }
+  function writeGp(g) {
+    var ks = Object.keys(g.days).sort();
+    while (ks.length > 70) delete g.days[ks.shift()];
+    writeJSON(KEYS.gpStats, g);
+    emit('player');
+  }
+  var gpCarry = {};
+  function gpTick(app, ms, at) {
+    if (!looksLikeApp(app) || !(ms > 0)) return 0;
+    var day = dayKey(at == null ? now() : at);
+    var ck = app + '|' + day;
+    gpCarry[ck] = (gpCarry[ck] || 0) + ms;
+    var sec = Math.floor(gpCarry[ck] / 1000);
+    if (sec <= 0) return 0;
+    gpCarry[ck] -= sec * 1000;
+    var g = readGp();
+    var d = (g.days[day] = g.days[day] || {});
+    var a = (d[app] = d[app] || {});
+    a.s = (a.s || 0) + sec;
+    writeGp(g);
+    touchPlayer();
+    return sec;
+  }
+  function gpCount(app, field) {
+    if (!looksLikeApp(app)) return;
+    var g = readGp();
+    var day = dayKey(now());
+    var d = (g.days[day] = g.days[day] || {});
+    var a = (d[app] = d[app] || {});
+    a[field] = (a[field] || 0) + 1;
+    writeGp(g);
+    touchPlayer();
+  }
+  /** The grown-up player's own stats on this device: { player, mode, device, synced, today:{ day, minutes, lessons,
+   *  learned, apps }, week:{ from, to, minutes, lessons, days }, mastery:{ app: { mastered, learning, of, lessons, at } } }. */
+  function gpStats() {
+    var g = readGp();
+    function info(day) {
+      var d = g.days[day] || {};
+      var out = { day: day, minutes: 0, lessons: 0, learned: 0, apps: {} };
+      var sec = 0;
+      for (var a in d) {
+        var x = d[a] || {};
+        sec += x.s || 0;
+        out.lessons += x.l || 0;
+        out.learned += x.n || 0;
+        out.apps[a] = { minutes: Math.floor((x.s || 0) / 60), lessons: x.l || 0, learned: x.n || 0 };
+      }
+      out.minutes = Math.floor(sec / 60);
+      return out;
+    }
+    var td = info(dayKey(now()));
+    for (var i = 0; i < APPS.length; i++) if (!td.apps[APPS[i]]) td.apps[APPS[i]] = { minutes: 0, lessons: 0, learned: 0 };
+    var from = dayKey(weekStart(now()));
+    var days = [], wm = 0, wl = 0;
+    for (var k = 0; k < 7; k++) {
+      var di = info(dayAdd(from, k));
+      days.push({ day: di.day, minutes: di.minutes, lessons: di.lessons });
+      wm += di.minutes;
+      wl += di.lessons;
+    }
+    return { player: playerNow(), mode: gpMode(), device: true, synced: false, today: td, week: { from: from, to: dayAdd(from, 6), minutes: wm, lessons: wl, days: days }, mastery: clone(g.mastery) };
+  }
+  /** The app tells the grown-up's stats how far the grown-up got (only while the grown-up plays). */
+  function gpMastery(app, m) {
+    if (gpMode() !== 'grownup' || !looksLikeApp(app) || !m || typeof m !== 'object') return false;
+    var g = readGp();
+    var o = {};
+    ['mastered', 'learning', 'of', 'lessons'].forEach(function (f) { if (m[f] != null && isFinite(Number(m[f]))) o[f] = Math.max(0, Math.round(Number(m[f]))); });
+    o.at = iso(now());
+    g.mastery[app] = o;
+    writeGp(g);
+    return true;
+  }
+  function pinCheck(pin, fallback) {
+    var FSm = env.sync || (root && root.FamilySync);
+    var p = String(pin == null ? '' : pin);
+    try {
+      if (FSm && typeof FSm.pinIsSet === 'function' && FSm.pinIsSet()) return Promise.resolve(FSm.checkPin(p)).then(function (x) { return x ? 'ok' : 'wrong'; }, function () { return 'wrong'; });
+    } catch (e) {}
+    if (typeof fallback === 'function') return Promise.resolve().then(function () { return fallback(p); }).then(function (x) { return x ? 'ok' : 'wrong'; }, function () { return 'wrong'; });
+    return Promise.resolve('no-pin');
+  }
+  /**
+   * Switch the player on this device. To the grown-up on his laptop: opts.pin is checked against the family PIN (or,
+   * when no family PIN is set, opts.checkPin(pin) from the app). Back to him: no PIN. -> Promise<{ ok, why, player }>
+   * (why: 'ok' | 'pin' (wrong PIN) | 'no-pin' (no family PIN and no app check)).
+   */
+  function setPlayer(p, opts) {
+    opts = opts || {};
+    p = p === 'grownup' ? 'grownup' : 'kid';
+    var need = p === 'grownup' && deviceRole() !== 'grownup' && playerNow() !== 'grownup';
+    return (need ? pinCheck(opts.pin, opts.checkPin || env.checkPin) : Promise.resolve('ok')).then(function (r) {
+      if (r !== 'ok') return { ok: false, why: r === 'wrong' ? 'pin' : r, player: playerNow() };
+      var prev = playerNow();
+      writeJSON(KEYS.player, { v: 1, player: p, at: iso(now()), last: now() });
+      if (prev !== p) {
+        emit('player');
+        try {
+          if (root && typeof root.dispatchEvent === 'function' && typeof CustomEvent === 'function') root.dispatchEvent(new CustomEvent('familyplayer:change', { detail: { player: p, from: prev } }));
+        } catch (e) {}
+      }
+      return { ok: true, why: 'ok', player: p };
+    });
+  }
+  /** A Storage-like view for an app: the listed keys (exact names, or 'prefix*') map to key + '@gp' for the grown-up; in
+   *  view-only mode they read his copy (family-sync's kidValue) and writes to them are dropped. Other keys pass through. */
+  function playerStorage(names, base) {
+    var list = (names || []).map(String);
+    function listed(k) {
+      k = String(k);
+      for (var i = 0; i < list.length; i++) {
+        var n = list[i];
+        if (k === n || (n.slice(-1) === '*' && k.indexOf(n.slice(0, -1)) === 0)) return true;
+      }
+      return false;
+    }
+    function b() { return base || store(); }
+    return {
+      getItem: function (k) {
+        var m = gpMode();
+        if (listed(k) && m === 'grownup') return b().getItem(String(k) + GP_SUFFIX);
+        if (listed(k) && m === 'view') {
+          var FSm = env.sync || (root && root.FamilySync);
+          if (FSm && typeof FSm.kidValue === 'function') { var kv = FSm.kidValue(String(k)); if (kv !== undefined) return kv; }
+        }
+        return b().getItem(k);
+      },
+      setItem: function (k, v) {
+        var m = gpMode();
+        if (listed(k) && m === 'view') return;
+        b().setItem(listed(k) && m === 'grownup' ? String(k) + GP_SUFFIX : k, v);
+      },
+      removeItem: function (k) {
+        var m = gpMode();
+        if (listed(k) && m === 'view') return;
+        b().removeItem(listed(k) && m === 'grownup' ? String(k) + GP_SUFFIX : k);
+      },
+      key: function (i) { return typeof b().key === 'function' ? b().key(i) : null; },
+      get length() { return b().length || 0; },
+    };
+  }
+  var player = {
+    SUFFIX: GP_SUFFIX, IDLE_MINUTES: GP_IDLE_MS / 60000, KEY: KEYS.player, STATS_KEY: KEYS.gpStats,
+    current: playerNow, mode: gpMode,
+    isGrownup: function () { return gpMode() === 'grownup'; },
+    viewOnly: function () { return gpMode() === 'view'; },
+    key: function (k) { return gpMode() === 'grownup' ? String(k) + GP_SUFFIX : String(k); },
+    db: function (name) { return gpMode() === 'grownup' ? String(name) + GP_SUFFIX : String(name); },
+    suffix: function () { return gpMode() === 'grownup' ? GP_SUFFIX : ''; },
+    set: setPlayer, stats: gpStats, reportMastery: gpMastery, storage: playerStorage,
+    needsPin: function () { return deviceRole() !== 'grownup' && playerNow() !== 'grownup'; },
+  };
+
   var FW = {
     VERSION: VERSION, KEYS: KEYS, APPS: APPS, APP_INFO: APP_INFO, DEFAULT_SETTINGS: DEFAULT_SETTINGS, DEFAULT_REWARDS: DEFAULT_REWARDS,
+    player: player,
+    LEGACY_APPS: LEGACY_APPS.slice(), splitSet: splitSet, splitPerApp: splitPerApp,
     MAX_EVENTS: MAX_EVENTS, MAX_TICKETS: MAX_TICKETS, MAX_REWARDS: MAX_REWARDS, SLOTS: SLOTS, COSMETIC_CATS: COSMETIC_CATS,
     configure: function (o) {
       o = o || {};
       if ('storage' in o) env.storage = o.storage;
       if ('now' in o) env.now = o.now;
       if ('app' in o) env.app = o.app; // this app's id: the default for claim()
+      if ('sync' in o) env.sync = o.sync; // 1.4.1: the FamilySync object (default: globalThis.FamilySync), for the family PIN
+      if ('checkPin' in o) env.checkPin = o.checkPin; // 1.4.1: the app's own PIN check when no family PIN is set
       if (o.resetMemory) {
         memData = {};
         wrongs = {};
@@ -2118,6 +2444,11 @@
       '@media (max-width:420px){.fw-tchip,.fw-counter{padding:0 8px;gap:3px;letter-spacing:-.01em;min-width:0;font-weight:600}.fw-mini-tri{width:20px;height:20px}}',
       '@media (max-width:359px){.fw-tchip .fw-unit{display:none}}',
       '.fw-tchip .fw-chip-sep{opacity:.45;font-weight:400}',
+      '.fw-gp-badge{background:#3b2a5c;color:#fff;border-color:#3b2a5c}', '.fw-gp-badge:hover{filter:brightness(1.1)}',
+      '.fw-tchip.fw-gp{border-color:#6e45ad;color:#3b2a5c;background:#f3eefb}', '.fw-view-badge{background:#e8eef7;color:#24406e;border-color:#9fb3d6}',
+      '.fw-gp-note{margin:0 0 12px;color:var(--fw-muted);font-size:15px}', '.fw-gp-switch{border-color:#6e45ad;color:#3b2a5c}',
+      '.fw-pin-row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:10px 0}', '.fw-pin-row input{font-size:24px;letter-spacing:.3em;width:7.5em;text-align:center;min-height:44px;border:1px solid var(--fw-line);border-radius:12px;padding:4px 8px}',
+      '.fw-pin-err{color:#b3261e;font-weight:700;min-height:1.4em;margin:4px 0}',
       '.fw-overlay{position:fixed;inset:0;z-index:2147483000;background:rgba(10,20,14,.45);display:flex;align-items:flex-start;justify-content:center;overflow:auto;padding:24px 12px}',
       '.fw-sheet{background:var(--fw-bg);color:var(--fw-ink);border-radius:20px;max-width:560px;width:100%;box-shadow:0 18px 48px rgba(0,0,0,.35);padding:18px 18px 22px;position:relative}',
       '.fw-sheet .fw-close{position:absolute;top:12px;right:12px}',
@@ -2209,7 +2540,7 @@
     }
 
     function names(skin) { return FW.names(skin || 'hyrule') || {}; }
-    var APP_EMOJI = { math: '\u2797', language: '\uD83D\uDCAC', code: '\uD83D\uDCBB', music: '\uD83C\uDFB5' };
+    var APP_EMOJI = { math: '\u2797', language: '\uD83D\uDCAC', code: '\uD83D\uDCBB', music: '\uD83C\uDFB5', grammar: '\uD83D\uDCDC', security: '\uD83D\uDEE1\uFE0F' };
     function tokWord(n) { return n === 1 ? 'token' : 'tokens'; }
     function goalText(m) { return m % 60 === 0 ? (m / 60) + (m === 60 ? ' hour' : ' hours') : m + ' minutes'; }
     /** "1 hour of learning = 6 🪙 = 1 reward" */
@@ -2399,7 +2730,7 @@
       var kids = [];
       var defs = s('defs', {});
       kids.push(defs);
-      var triApps = FW.APPS.filter(function (a) { return info(a).piece !== 'note'; });
+      var triApps = FW.APPS.filter(function (a) { return !info(a).piece || info(a).piece === 'triangle'; });
       var extras = [];
       var x = 100;
       var idx = 0;
@@ -2421,12 +2752,20 @@
           piece(a, poly, poly, t.top, t.bot);
         } else if (apps.indexOf(a) >= 0) extras.push({ a: a, kind: 'tri' });
       });
-      FW.APPS.forEach(function (a) { if (info(a).piece === 'note' && apps.indexOf(a) >= 0) extras.push({ a: a, kind: 'note' }); });
+      FW.APPS.forEach(function (a) { var pc = info(a).piece; if ((pc === 'note' || pc === 'scroll' || pc === 'shield') && apps.indexOf(a) >= 0) extras.push({ a: a, kind: pc }); });
       extras.forEach(function (e) {
         var x0 = x + 8;
         if (e.kind === 'note') {
           var g = function (at) { return s('g', {}, noteShapes(x0, at)); };
           piece(e.a, g, g, 8, 81);
+        } else if (e.kind === 'scroll') {
+          // 1.4: a rolled scroll (Grammar & Spelling Quest), 40 wide
+          var sc = function (at) { at.d = 'M' + (x0 + 4) + ' 14 h32 a6 6 0 0 1 0 12 h-2 v42 a6 6 0 0 1 0 12 h-32 a6 6 0 0 1 0 -12 h2 v-42 a6 6 0 0 1 0 -12 Z'; return s('path', at); };
+          piece(e.a, sc, sc, 14, 80);
+        } else if (e.kind === 'shield') {
+          // 1.4: a shield (Security Quest), 40 wide
+          var sh = function (at) { at.d = 'M' + (x0 + 20) + ' 10 L' + (x0 + 38) + ' 18 V44 C' + (x0 + 38) + ' 62 ' + (x0 + 30) + ' 74 ' + (x0 + 20) + ' 82 C' + (x0 + 10) + ' 74 ' + (x0 + 2) + ' 62 ' + (x0 + 2) + ' 44 V18 Z'; return s('path', at); };
+          piece(e.a, sh, sh, 10, 82);
         } else {
           var pts = (x0 + 20) + ',45.5 ' + x0 + ',85 ' + (x0 + 40) + ',85';
           var poly = function (at) { at.points = pts; return s('polygon', at); };
@@ -3123,6 +3462,12 @@
       var skin = o.skin;
       var uid = 'fw' + (++uidSeq);
       function render() {
+        var gm = FW.player ? FW.player.mode() : 'kid';
+        if (gm !== 'kid') { // 1.4.1: a clear badge while the grown-up plays (or his run is shown view-only)
+          var bl = gm === 'grownup' ? 'Grown-up player is on. Rewards are paused. Tap to switch back or see your stats.' : 'View only: his run on a grown-up device.';
+          return h('button', { type: 'button', 'class': 'fw-btn fw-counter ' + (gm === 'grownup' ? 'fw-gp-badge' : 'fw-view-badge'), 'aria-label': bl, title: bl, key: 'counter', 'data-gp': gm,
+            onclick: function () { openGpSheet(o); } }, [h('span', { text: gm === 'grownup' ? '\uD83D\uDC64 Grown-up' : '\uD83D\uDC41 View only' })]);
+        }
         var n = names(skin);
         var ts = triState(n);
         var b = ts.b;
@@ -3158,6 +3503,17 @@
     FW.mountTodayChip = function (el, o) {
       o = o || {};
       function render() {
+        var gm = FW.player ? FW.player.mode() : 'kid';
+        if (gm === 'grownup') { // 1.4.1: the grown-up's own minutes on this device, no tokens
+          var gs = FW.player.stats();
+          var gl = 'Grown-up player: ' + gs.today.minutes + ' minutes today on this device. Earns no rewards. Tap for your stats.';
+          return h('button', { type: 'button', 'class': 'fw-btn fw-tchip fw-gp', 'aria-label': gl, title: gl, key: 'chip', 'data-gp': '1', 'data-min': String(gs.today.minutes),
+            onclick: function () { openGpSheet(o); } }, [h('span', { text: '\uD83D\uDC64' }), h('span', null, ['\u23F1 ' + gs.today.minutes, h('span', { 'class': 'fw-unit', text: ' min' })])]);
+        }
+        if (gm === 'view') {
+          var vl = 'His run, view only on this grown-up device. Tap to play as the grown-up.';
+          return h('button', { type: 'button', 'class': 'fw-btn fw-tchip fw-view-badge', 'aria-label': vl, title: vl, key: 'chip', 'data-view': '1', onclick: function () { openGpSheet(o); } }, [h('span', { text: '\uD83D\uDC41 View only' })]);
+        }
         var td = FW.timeToday();
         var label = 'Today: ' + td.minutes + ' of ' + td.goal + ' minutes of learning, ' + td.tokens + ' ' + tokWord(td.tokens) + '. Tap for My time today.';
         return h('button', {
@@ -3177,6 +3533,121 @@
       return { update: base.update, destroy: function () { clearInterval(iv); base.destroy(); } };
     };
     FW.openTimeToday = function (o) { return openTimeSheet(o || {}); };
+
+    // ---------- 1.4.1: the grown-up player (stats sheet, PIN-gated switch) ----------
+    function reloadAfterSwitch(o, p) {
+      if (o && typeof o.onSwitch === 'function') return o.onSwitch(p);
+      try { root.location.reload(); } catch (e) {}
+      return undefined;
+    }
+    function gpNodes(o, close) {
+      var gm = FW.player.mode();
+      var st = FW.player.stats();
+      var maxA = 1;
+      FW.APPS.forEach(function (a) { maxA = Math.max(maxA, (st.today.apps[a] || {}).minutes || 0); });
+      var bars = FW.APPS.map(function (a) {
+        var x = st.today.apps[a] || { minutes: 0, lessons: 0 };
+        return h('div', { 'class': 'fw-tbar', 'data-app': a }, [
+          h('span', { 'class': 'fw-ticon', 'aria-hidden': 'true', text: APP_EMOJI[a] || '\u2B50' }),
+          h('b', { text: appName(a) }),
+          h('span', { 'class': 'fw-track', role: 'img', 'aria-label': appName(a) + ': ' + minText(x.minutes) }, [h('span', { 'class': 'fw-fill', style: 'width:' + Math.min(100, Math.round((x.minutes / Math.max(maxA, 30)) * 100)) + '%;background:' + (info(a).color || '#888') })]),
+          h('span', { 'class': 'fw-tmin', text: minText(x.minutes) })
+        ]);
+      });
+      var mastery = Object.keys(st.mastery).filter(function (a) { return FW.APP_INFO[a]; }).map(function (a) {
+        var m = st.mastery[a] || {};
+        var bits = [];
+        if (m.mastered != null) bits.push('mastered ' + m.mastered + (m.of != null ? ' of ' + m.of : ''));
+        if (m.learning != null) bits.push('learning ' + m.learning);
+        if (m.lessons != null) bits.push(m.lessons + ' lessons');
+        return h('li', { text: appName(a) + ': ' + (bits.join(' \u00b7 ') || '\u2014') });
+      });
+      var kid = o && o.kidLabel ? String(o.kidLabel).slice(0, 24) : 'the kid player';
+      var out = [h('h2', { 'class': 'fw-h2', text: gm === 'view' ? '\uD83D\uDC41 His run (view only)' : '\uD83D\uDC64 Grown-up player' })];
+      if (gm === 'view') {
+        out.push(h('p', { 'class': 'fw-gp-note', text: 'This is a grown-up device, so his run is view only here. Nothing you do changes it.' }));
+        out.push(btn('\uD83D\uDC64 Play as the grown-up', function () { FW.player.set('grownup').then(function () { if (close) close(); reloadAfterSwitch(o, 'grownup'); }); }, { cls: 'fw-gp-switch', key: 'gp-play' }));
+        return out;
+      }
+      out.push(h('p', { 'class': 'fw-gp-note', text: 'Your own run. It earns no shards, rupees or tokens and never counts for him. Saved on this device only (not synced).' }));
+      out.push(h('div', { 'class': 'fw-tsum' }, [
+        h('div', { 'class': 'fw-tbox' }, [h('b', { text: String(st.today.minutes) }), h('span', { text: 'minutes today' })]),
+        h('div', { 'class': 'fw-tbox' }, [h('b', { text: String(st.today.lessons) }), h('span', { text: 'lessons today' })]),
+        h('div', { 'class': 'fw-tbox' }, [h('b', { text: String(st.week.minutes) }), h('span', { text: 'minutes this week' })])
+      ]));
+      out.push(h('div', null, bars));
+      if (mastery.length) out.push(h('ul', { 'class': 'fw-gp-mastery' }, mastery));
+      if (FW.player.isGrownup() && !(o && o.noSwitch)) out.push(h('div', { 'class': 'fw-row', style: 'margin-top:12px' }, [btn('\u21A9 Back to ' + kid, function () { FW.player.set('kid').then(function () { if (close) close(); reloadAfterSwitch(o, 'kid'); }); }, { cls: 'fw-primary', key: 'gp-back' })]));
+      return out;
+    }
+    function openGpSheet(o) {
+      injectCSS();
+      var prev = document.activeElement;
+      var ov = h('div', { 'class': 'fw-root fw-overlay', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Grown-up player' });
+      var sheet = h('div', { 'class': 'fw-sheet fw-time' });
+      ov.appendChild(sheet);
+      var inner = h('div');
+      var closeB = btn('Close', function () { done(); }, { cls: 'fw-close', key: 'gp-close' });
+      sheet.appendChild(closeB);
+      sheet.appendChild(inner);
+      function draw() { while (inner.firstChild) inner.removeChild(inner.firstChild); add(inner, gpNodes(o, done)); }
+      draw();
+      var off = FW.onChange(draw);
+      function key(e) { if (e.key === 'Escape') done(); }
+      function done() { if (typeof off === 'function') off(); document.removeEventListener('keydown', key, true); if (ov.parentNode) ov.parentNode.removeChild(ov); try { if (prev && prev.focus) prev.focus(); } catch (e) {} }
+      ov.addEventListener('click', function (e) { if (e.target === ov) done(); });
+      document.addEventListener('keydown', key, true);
+      document.body.appendChild(ov);
+      try { closeB.focus(); } catch (e) {}
+      return { close: done, root: ov };
+    }
+    /** The family PIN prompt for the switch to the grown-up player on his laptop. */
+    function openPinSheet(o) {
+      injectCSS();
+      var prev = document.activeElement;
+      var ov = h('div', { 'class': 'fw-root fw-overlay', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Grown-up player: family PIN' });
+      var sheet = h('div', { 'class': 'fw-sheet' });
+      ov.appendChild(sheet);
+      var input = h('input', { type: 'password', inputmode: 'numeric', autocomplete: 'off', maxlength: '12', 'aria-label': 'Family PIN', 'data-fw-key': 'gp-pin' });
+      var err = h('p', { 'class': 'fw-pin-err', role: 'alert' });
+      function done() { document.removeEventListener('keydown', key, true); if (ov.parentNode) ov.parentNode.removeChild(ov); try { if (prev && prev.focus) prev.focus(); } catch (e) {} }
+      function go() {
+        FW.player.set('grownup', { pin: input.value, checkPin: o && o.checkPin }).then(function (r) {
+          if (r.ok) { done(); reloadAfterSwitch(o, 'grownup'); return; }
+          err.textContent = r.why === 'no-pin' ? 'Set the family PIN in the Family Hub first.' : 'That PIN is not right.';
+          input.value = '';
+          try { input.focus(); } catch (e) {}
+        });
+      }
+      function key(e) { if (e.key === 'Escape') done(); else if (e.key === 'Enter' && document.activeElement === input) go(); }
+      add(sheet, [
+        btn('Close', function () { done(); }, { cls: 'fw-close', key: 'pin-close' }),
+        h('h2', { 'class': 'fw-h2', text: '\uD83D\uDC64 Grown-up player' }),
+        h('p', { 'class': 'fw-gp-note', text: 'A grown-up plays their own run here. It earns no rewards and never changes his. Enter the family PIN.' }),
+        h('div', { 'class': 'fw-pin-row' }, [input, btn('Start', go, { cls: 'fw-primary', key: 'pin-go' })]),
+        err
+      ]);
+      ov.addEventListener('click', function (e) { if (e.target === ov) done(); });
+      document.addEventListener('keydown', key, true);
+      document.body.appendChild(ov);
+      try { input.focus(); } catch (e) {}
+      return { close: done, root: ov, input: input };
+    }
+    /** 1.4.1: the player switch for an app's menu or top bar: "Grown-up player" (family PIN on his laptop) / "Back to him". */
+    FW.mountPlayerSwitch = function (el, o) {
+      o = o || {};
+      function render() {
+        var gm = FW.player.mode();
+        var kid = o.kidLabel ? String(o.kidLabel).slice(0, 24) : 'the kid player';
+        if (gm === 'grownup') return btn('\u21A9 Back to ' + kid, function () { FW.player.set('kid').then(function () { reloadAfterSwitch(o, 'kid'); }); }, { cls: 'fw-gp-switch', key: 'gp-switch', label: 'Grown-up player is on. Switch back to ' + kid + '.' });
+        if (gm === 'view') return btn('\uD83D\uDC64 Play as the grown-up', function () { FW.player.set('grownup').then(function () { reloadAfterSwitch(o, 'grownup'); }); }, { cls: 'fw-gp-switch', key: 'gp-switch' });
+        return btn('\uD83D\uDC64 Grown-up player', function () { openPinSheet(o); }, { cls: 'fw-gp-switch', key: 'gp-switch', label: 'Grown-up player (needs the family PIN)' });
+      }
+      var base = makeMount(el, render, { cls: 'fw-inline' });
+      base.root.style.display = 'inline-block';
+      return { update: base.update, destroy: base.destroy, openPin: function () { return openPinSheet(o); }, openStats: function () { return openGpSheet(o); } };
+    };
+    FW.openPlayerStats = function (o) { return openGpSheet(o || {}); };
 
     // ---------- 6. Equipped items ----------
     FW.applyEquipped = function (handlers) {

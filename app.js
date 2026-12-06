@@ -4,7 +4,7 @@
   'use strict';
   var G = window;
   var MQ = (G.MQ = G.MQ || {});
-  MQ.version = '202611300500';
+  MQ.version = '202612060300';
   MQ.app = 'music';
   MQ.speed = 1; // tests raise this to run rhythm items faster
 
@@ -68,21 +68,63 @@
   MQ.errors = [];
   MQ.logError = function (e) { try { MQ.errors.push(String(e && (e.stack || e.message) || e)); if (MQ.errors.length > 50) MQ.errors.shift(); console.error(e); } catch (x) {} };
 
-  // ---------- storage (falls back to memory in sandboxed previews) ----------
+  // ---------- who's playing: the kid (default) or the Grown-up (family-wallet 1.4.1 FamilyWallet.player) ----------
+  // The Grown-up gets an "@gp" copy of every key in OWN (IndexedDB likewise), saved on this device only. Everything
+  // else is shared and stays exactly as it is: musicQuest.myLessons.v1 (lesson data from the Family Hub), every
+  // familyApps.* key (family-wide, owned by the shared modules), hyruleKit.* (look and sound of the shared kit). His keys
+  // are never migrated or rewritten. In 'view' (his run on a grown-up device) his copy is read and never written.
+  var OWN = { 'musicQuest.v1': 1, 'musicQuest.songArchive.v1': 1 };
   var mem = {};
   var ls = null;
   try { ls = G.localStorage; var k = '__mq_probe'; ls.setItem(k, '1'); ls.removeItem(k); } catch (e) { ls = null; }
   MQ.storageOK = !!ls;
+  function rawGet(k) { try { return ls ? ls.getItem(k) : (k in mem ? mem[k] : null); } catch (e) { return k in mem ? mem[k] : null; } }
+  function rawSet(k, s) { try { if (ls) ls.setItem(k, s); else mem[k] = s; } catch (e) { mem[k] = s; } }
+  function rawDel(k) { try { if (ls) ls.removeItem(k); else delete mem[k]; } catch (e) {} delete mem[k]; }
+  var BASE = { getItem: rawGet, setItem: rawSet, removeItem: rawDel };
+  var playerStore = null;
+  var WHO = (MQ.who = {
+    OWN_KEYS: Object.keys(OWN), SHARED_KEYS: ['musicQuest.myLessons.v1'], OWN_DBS: ['musicQuest'],
+    api: function () { var f = G.FamilyWallet; return f && f.player && typeof f.player.mode === 'function' ? f.player : null; },
+    /** 'kid' | 'grownup' | 'view' (his run, read-only, on a grown-up device) */
+    mode: function () { var p = WHO.api(); if (!p) return 'kid'; try { var m = p.mode(); return m === 'grownup' || m === 'view' ? m : 'kid'; } catch (e) { return 'kid'; } },
+    isKid: function () { return WHO.mode() === 'kid'; },
+    isGrownup: function () { return WHO.mode() === 'grownup'; },
+    isView: function () { return WHO.mode() === 'view'; },
+    /** rewards, his time, his reports: only while he plays */
+    earns: function () { return WHO.mode() === 'kid' && WHO.loaded === 'kid'; },
+    owns: function (key) { return !!OWN[key]; },
+    /** the player whose state is in memory (set at load); a save never crosses players */
+    loaded: null,
+    key: function (key) { if (!OWN[key]) return key; var p = WHO.api(); try { if (p && typeof p.key === 'function') return p.key(key); } catch (e) {} return key; },
+    db: function (name) { var p = WHO.api(); try { if (p && typeof p.db === 'function') return p.db(name); } catch (e) {} return name; },
+    /** a Storage-like view: his keys for him, "@gp" copies for the grown-up, his copy read-only in view mode */
+    storage: function () {
+      var p = WHO.api();
+      if (!p || typeof p.storage !== 'function') return BASE;
+      if (!playerStore) playerStore = p.storage(WHO.OWN_KEYS, BASE);
+      return playerStore;
+    },
+  });
+  /** after 30 idle minutes his laptop goes back to him by itself: never save the grown-up's state into his keys (or the
+   *  other way round). Returns true when the player changed since load (the caller drops the write and reloads). */
+  WHO.changed = function () { return WHO.loaded != null && WHO.mode() !== WHO.loaded; };
+  WHO.onChanged = null; // set by the boot: reload (or re-initialize in a preview) at a calm moment
+
+  // ---------- storage (falls back to memory in sandboxed previews); every app key goes through MQ.who ----------
   MQ.store = {
     get: function (key, dflt) {
-      try { var v = ls ? ls.getItem(key) : (key in mem ? mem[key] : null); return v == null ? dflt : JSON.parse(v); } catch (e) { return dflt; }
+      try { var v = WHO.storage().getItem(key); return v == null ? dflt : JSON.parse(v); } catch (e) { return dflt; }
     },
     set: function (key, val) {
-      var s = JSON.stringify(val);
-      try { if (ls) ls.setItem(key, s); else mem[key] = s; } catch (e) { mem[key] = s; }
+      if (OWN[key] && WHO.changed()) { if (WHO.onChanged) WHO.onChanged(); return false; }
+      WHO.storage().setItem(key, JSON.stringify(val)); return true;
     },
-    remove: function (key) { try { if (ls) ls.removeItem(key); else delete mem[key]; } catch (e) {} },
-    raw: function (key) { try { return ls ? ls.getItem(key) : (key in mem ? mem[key] : null); } catch (e) { return null; } },
+    remove: function (key) { if (OWN[key] && WHO.changed()) return; WHO.storage().removeItem(key); },
+    raw: function (key) { try { return WHO.storage().getItem(key); } catch (e) { return null; } },
+    /** his own copy of a key, whoever plays: for family-wide fields kept inside his progress (the PIN, the look) */
+    kidGet: function (key, dflt) { try { var v = rawGet(key); return v == null ? dflt : JSON.parse(v); } catch (e) { return dflt; } },
+    kidSet: function (key, val) { rawSet(key, JSON.stringify(val)); },
   };
 
   // ---------- progress (musicQuest.v1) ----------
@@ -101,19 +143,29 @@
       seen: {},
     };
   }
+  /** the Grown-up's first start: a fresh run that copies only this device's settings from his (mic, MIDI, latency, look,
+   *  and music/sounds on or off, which set the shared kit volume) */
+  function freshGrownup() {
+    var f = fresh(), his = MQ.store.kidGet(KEY, null), hs = his && his.settings && typeof his.settings === 'object' ? his.settings : {};
+    ['mic', 'midi', 'latencyMs', 'look', 'music', 'sfx'].forEach(function (k) { if (hs[k] != null) f.settings[k] = hs[k]; });
+    f.nickname = 'Grown-up'; f.gp = { start: null }; // no placement chosen yet
+    return f;
+  }
   MQ.load = function () {
+    WHO.loaded = WHO.mode();
     var p = MQ.store.get(KEY, null);
-    var f = fresh();
+    var f = WHO.loaded === 'grownup' ? freshGrownup() : fresh();
     if (!p || typeof p !== 'object') return f;
     Object.keys(f).forEach(function (k) {
       if (p[k] == null) p[k] = f[k];
       else if (f[k] && typeof f[k] === 'object' && !Array.isArray(f[k]) && p[k] && typeof p[k] === 'object') Object.keys(f[k]).forEach(function (j) { if (p[k][j] == null) p[k][j] = f[k][j]; });
     });
+    if (WHO.loaded === 'grownup') { var his = MQ.store.kidGet(KEY, null); if (his && his.settings && his.settings.look) p.settings.look = his.settings.look; } // the look is family-wide
     return p;
   };
   MQ.P = null; // the progress object
   MQ.save = function () { if (MQ.P && !MQ.staleProgress) MQ.store.set(KEY, MQ.P); MQ.emit('saved'); };
-  MQ.resetProgress = function () { MQ.P = fresh(); MQ.save(); };
+  MQ.resetProgress = function () { MQ.P = WHO.loaded === 'grownup' ? freshGrownup() : fresh(); MQ.save(); };
   MQ.progressKey = KEY;
 
   // ---------- router ----------
@@ -1264,6 +1316,7 @@
   function once(id, n, reason) { var r = MQ.v2 ? MQ.v2.earnOnce(id, n, reason) : { paid: 0, banked: 0 }; W.lastPaid = r; return r.paid; }
   /** what the last classic finish really paid (v2: once per lesson; repeats pay nothing) */
   W.rewardChips = function (extra) {
+    if (!MQ.who.earns()) { W.lastPaid = null; return MQ.h('div.reward', [MQ.h('span.rw', 'Nice!')]); } // the Grown-up: no rewards shown
     var r = W.lastPaid || { paid: 0, banked: 0 }, chips = [];
     if (r.paid) chips.push(MQ.h('span.rw', '+' + r.paid + ' ♪ Song shards'));
     else if (r.banked) chips.push(MQ.h('span.rw', '+' + r.banked + ' ♪ saved for tomorrow'));
@@ -1285,10 +1338,9 @@
   W.isRepeat = function () { var c = MQ.current(); return !!(c && c.repeat); }; // review of graduated content: minutes count, no shards
   W.start = function () {
     var f = FW(); if (!f || tracker) return;
-    try { f.migrateApp(APP, { rupees: 0, tokens: 0, owned: [] }); } catch (e) { MQ.logError(e); }
-    registerBelts();
+    if (MQ.who.earns()) { try { f.migrateApp(APP, { rupees: 0, tokens: 0, owned: [] }); } catch (e) { MQ.logError(e); } registerBelts(); }
     try { tracker = f.startTracker(APP, { isLearning: W.isLearning, isRepeat: W.isRepeat }); } catch (e) { MQ.logError(e); }
-    try { if (f.releaseBanked) f.releaseBanked(APP); } catch (e) { MQ.logError(e); }
+    try { if (f.releaseBanked && MQ.who.earns()) f.releaseBanked(APP); } catch (e) { MQ.logError(e); }
     // sound counts as activity: the mic hears him playing his real piano or recorder
     MQ.on('miclevel', function (lvl) { if (lvl > (MQ.mic.threshold * 1.5) && W.isLearning()) W.poke('mic'); });
     MQ.on('input', function (ev) { if (ev.type === 'note' || ev.type === 'micnote' || ev.type === 'tap') W.poke(ev.src); });
@@ -1319,7 +1371,7 @@
     if (counter && counter.skin !== W.skin()) { try { counter.api.destroy(); } catch (e) {} counter = null; }
     if (!counter) {
       var holder = MQ.h('span.tb-counter');
-      try { counter = { skin: W.skin(), holder: holder, api: f.mountCounter(holder, { app: APP, skin: W.skin(), onOpen: function () { MQ.audio.sfx('select'); MQ.go('treasure'); } }) }; } catch (e) { MQ.logError(e); return; }
+      try { counter = { skin: W.skin(), holder: holder, api: f.mountCounter(holder, { app: APP, skin: W.skin(), kidLabel: MQ.who.kidLabel(), onSwitch: function () { MQ.who.onChanged(); }, onOpen: function () { MQ.audio.sfx('select'); MQ.go('treasure'); } }) }; } catch (e) { MQ.logError(e); return; }
     }
     el.appendChild(counter.holder);
     try { counter.api.update(); } catch (e) {}
@@ -1372,7 +1424,7 @@
     var s = W.SECRETS.filter(function (x) { return x.id === id; })[0]; if (!s) return false;
     MQ.P.secrets.found[id] = new Date().toISOString(); MQ.save();
     rec('secret', { id: id });
-    var f = FW(); if (f) try { f.secret(APP, MQ.word('skulltula') + ': ' + s.name); } catch (e) { MQ.logError(e); }
+    var f = FW(); if (f && MQ.who.earns()) try { f.secret(APP, MQ.word('skulltula') + ': ' + s.name); } catch (e) { MQ.logError(e); }
     MQ.celebrateSecret && MQ.celebrateSecret(s); // shows (with its sound) at a calm moment
     return true;
   };
@@ -2489,10 +2541,10 @@
 
   // ---------- local recordings (IndexedDB; never uploaded) ----------
   var REC = (MQ.recordings = { mem: [] });
-  function db() { return new Promise(function (res, rej) { try { var r = indexedDB.open('musicQuest', 1); r.onupgradeneeded = function () { r.result.createObjectStore('recordings', { keyPath: 'id' }); }; r.onsuccess = function () { res(r.result); }; r.onerror = function () { rej(r.error); }; } catch (e) { rej(e); } }); }
-  REC.save = function (rec) { return db().then(function (d) { return new Promise(function (res) { var tx = d.transaction('recordings', 'readwrite'); tx.objectStore('recordings').put(rec); tx.oncomplete = function () { res(true); }; tx.onerror = function () { res(false); }; }); }).catch(function () { REC.mem.push(rec); return true; }); };
+  function db() { return new Promise(function (res, rej) { try { var r = indexedDB.open(MQ.who.db('musicQuest'), 1); r.onupgradeneeded = function () { r.result.createObjectStore('recordings', { keyPath: 'id' }); }; r.onsuccess = function () { res(r.result); }; r.onerror = function () { rej(r.error); }; } catch (e) { rej(e); } }); }
+  REC.save = function (rec) { if (MQ.who.loaded === 'view') return Promise.resolve(false); return db().then(function (d) { return new Promise(function (res) { var tx = d.transaction('recordings', 'readwrite'); tx.objectStore('recordings').put(rec); tx.oncomplete = function () { res(true); }; tx.onerror = function () { res(false); }; }); }).catch(function () { REC.mem.push(rec); return true; }); };
   REC.list = function (pieceId) { return db().then(function (d) { return new Promise(function (res) { var out = []; var tx = d.transaction('recordings', 'readonly'); var c = tx.objectStore('recordings').openCursor(); c.onsuccess = function () { var cur = c.result; if (cur) { if (!pieceId || cur.value.pieceId === pieceId) out.push(cur.value); cur.continue(); } else res(out); }; c.onerror = function () { res(out); }; }); }).catch(function () { return REC.mem.filter(function (r) { return !pieceId || r.pieceId === pieceId; }); }); };
-  REC.prune = function (pieceId, keep) { return REC.list(pieceId).then(function (all) { all.sort(function (a, b) { return a.at < b.at ? 1 : -1; }); var drop = all.slice(keep || 6); return db().then(function (d) { var tx = d.transaction('recordings', 'readwrite'); drop.forEach(function (r) { tx.objectStore('recordings').delete(r.id); }); }).catch(function () {}); }); };
+  REC.prune = function (pieceId, keep) { if (MQ.who.loaded === 'view') return Promise.resolve(false); return REC.list(pieceId).then(function (all) { all.sort(function (a, b) { return a.at < b.at ? 1 : -1; }); var drop = all.slice(keep || 6); return db().then(function (d) { var tx = d.transaction('recordings', 'readwrite'); drop.forEach(function (r) { tx.objectStore('recordings').delete(r.id); }); }).catch(function () {}); }); };
 
   function pstate(id) { var P = MQ.P; return P.practice.pieces[id] || (P.practice.pieces[id] = { chunks: {}, tempo: {}, quests: 0 }); }
   MQ.pstate = pstate;
@@ -2741,7 +2793,7 @@
   // ---------- board ----------
   MQ.screens.recorder = function (p) {
     var i = p.i != null ? p.i : R.current();
-    var b = R.BELTS[i], got = R.earned(b.id), locked = i > R.current();
+    var b = R.BELTS[i], got = R.earned(b.id), locked = MQ.who.loaded !== 'grownup' && i > R.current();
     var song = R.SONGS[b.song];
     var newNotes = b.newNotes.length ? b.newNotes : R.notesUpTo(i).slice(-3);
     var charts = h('div.charts', newNotes.map(function (n) { return MQ.svg(N.recorder(n, R.system(), { maxH: 150, label: label(n) }), 'chart'); }));
@@ -3001,9 +3053,9 @@
   PA.askPin = function (title) {
     return new Promise(function (resolve) {
       var family = !!(MQ.sync && MQ.sync.pinIsSet());
-      var setting = !family && !S().pin, first = null, val = '';
+      var setting = !family && !MQ.who.pinHash(), first = null, val = '';
       var disp = h('div.pindisp', '○○○○');
-      var msg = h('p.say', setting ? 'Grown-up: choose a 4-digit PIN.' : (title || 'Grown-ups only: enter the PIN.'));
+      var msg = h('p.say', setting ? 'Grown-up: choose a 4-digit PIN.' : (title || 'Grown-ups only: enter the PIN.') + (window.MQ_PREVIEW && MQ.who.PREVIEW_PIN && !family ? ' (Preview PIN: ' + MQ.who.PREVIEW_PIN + ')' : ''));
       var pad = h('div.pinpad');
       var m;
       function draw() { disp.textContent = '●●●●'.slice(0, val.length) + '○○○○'.slice(val.length); }
@@ -3014,15 +3066,15 @@
         setTimeout(function () {
           if (setting) {
             if (!first) { first = val; val = ''; msg.textContent = 'Type it once more.'; draw(); return; }
-            if (first === val) { S().pin = hashPin(val); MQ.save(); m.close(); resolve(true); return; }
+            if (first === val) { MQ.who.setPinHash(hashPin(val)); MQ.who.holdPin(val); m.close(); resolve(true); return; }
             first = null; val = ''; msg.textContent = 'Those did not match. Choose a PIN.'; draw(); return;
           }
           if (family) {
             msg.textContent = 'Checking…';
-            MQ.sync.checkPin(val).then(function (ok) { if (ok) { m.close(); resolve(true); } else { val = ''; msg.textContent = 'Not quite. Try again.'; draw(); } }, function () { val = ''; msg.textContent = 'Not quite. Try again.'; draw(); });
+            MQ.sync.checkPin(val).then(function (ok) { if (ok) { MQ.who.holdPin(val); m.close(); resolve(true); } else { val = ''; msg.textContent = 'Not quite. Try again.'; draw(); } }, function () { val = ''; msg.textContent = 'Not quite. Try again.'; draw(); });
             return;
           }
-          if (hashPin(val) === S().pin) { m.close(); resolve(true); } else { val = ''; msg.textContent = 'Not quite. Try again.'; draw(); }
+          if (hashPin(val) === MQ.who.pinHash()) { MQ.who.holdPin(val); m.close(); resolve(true); } // held in memory for 2 minutes: one PIN entry to the Grown-up else { val = ''; msg.textContent = 'Not quite. Try again.'; draw(); }
         }, 120);
       }
       ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'del', '0', 'x'].forEach(function (d) {
@@ -3078,7 +3130,7 @@
     var tabs = h('div.tabs', [['lessons', 'My Lessons data'], ['learn', 'Learn units'], ['rewards', 'Rewards'], ['sync', 'Family sync'], ['data', 'Progress & privacy']].map(function (t) { return h('button.tab' + (tab === t[0] ? '.on' : ''), { onclick: function () { MQ.go('parent', { tab: t[0] }, { replace: true }); } }, t[1]); }));
     var body = h('div.parentbody');
     var head = h('div.parenthead', [h('h1.title', 'Parent corner')]);
-    var el = h('div.card.parent', [head, tabs, body]);
+    var el = h('div.card.parent', [head, MQ.who.card ? MQ.who.card() : null, tabs, body]); // Who's playing? (the kid or the Grown-up)
     var mounts = [];
     if (MQ.sync) { mounts.push(MQ.sync.mountStatus(head)); var pb = h('div.practicebox'); head.appendChild(pb); mounts.push(MQ.sync.mountPracticeBanner(pb)); }
     var kid = !!(MQ.sync && MQ.sync.isKid());
@@ -3189,17 +3241,18 @@
   };
   function dataTab(body) {
     var P = MQ.P;
-    var mins = 0; try { var tt = MQ.store.get('familyApps.walletTime.v1', null); if (tt && tt.days) Object.keys(tt.days).forEach(function (k) { mins += (tt.days[k].music || 0) / 60000; }); } catch (e) {}
+    // minutes from the family wallet (all 6 apps count the same way); the Grown-up's own minutes from its stats
+    var mins = 0; try { if (MQ.who.loaded === 'grownup') mins = MQ.who.minutesWeek(); else { var fw = window.FamilyWallet, wk = fw && fw.timeWeek ? fw.timeWeek(0) : null; (wk && wk.days || []).forEach(function (d) { mins += (d.apps && d.apps.music) || 0; }); } } catch (e) {}
     body.appendChild(h('div.plist', [h('h3', 'Progress'),
       h('div.pitem', 'Nickname: ' + (P.nickname || '(none)')),
       h('div.pitem', 'Path lessons done: ' + Object.keys(P.path.lessons).filter(function (k) { return P.path.lessons[k].done; }).length + ' · bosses: ' + P.stats.bosses),
       h('div.pitem', 'Recorder belts: ' + (MQ.recorder.earnedBelts().map(function (b) { return b.name; }).join(', ') || 'none yet')),
-      h('div.pitem', 'Practice days: ' + Object.keys(P.practice.days).length + ' · active music minutes (all time): ' + Math.round(mins)),
+      h('div.pitem', 'Practice days: ' + Object.keys(P.practice.days).length + ' · active music minutes this week: ' + Math.round(mins)),
       h('div.pitem', MQ.word('skulltulas') + ': ' + MQ.wallet.foundCount() + ' of 18')]));
     body.appendChild(h('div.row', [
       h('button.btn', { onclick: function () { var nn = prompt('New nickname (no real names):', P.nickname || ''); if (nn != null) { P.nickname = nn.slice(0, 16); MQ.save(); MQ.refresh(); } } }, 'Change nickname'),
-      (MQ.sync && MQ.sync.pinIsSet()) ? h('span.hubline', 'The PIN is set in the Family Hub.') : h('button.btn', { onclick: function () { S().pin = null; MQ.save(); PA.askPin().then(function () { MQ.refresh(); }); } }, 'Change PIN'),
-      h('button.btn', { onclick: function () { if (confirm((MQ.sync && MQ.sync.isKid()) ? 'Erase Music Quest progress? This laptop is connected, so his synced Music Quest progress is erased too. (The shared wallet stays.)' : 'Erase Music Quest progress on this device? (Shared wallet stays.)')) { var pin = S().pin; MQ.resetProgress(); MQ.P.settings.pin = pin; MQ.save(); MQ.home(); } } }, 'Reset Music Quest progress'),
+      (MQ.sync && MQ.sync.pinIsSet()) ? h('span.hubline', 'The PIN is set in the Family Hub.') : h('button.btn', { onclick: function () { MQ.who.setPinHash(null); PA.askPin().then(function () { MQ.refresh(); }); } }, 'Change PIN'),
+      h('button.btn', { onclick: function () { if (confirm(MQ.who.loaded === 'grownup' ? 'Erase the Grown-up\u2019s Music Quest progress on this device? His run stays as it is.' : (MQ.sync && MQ.sync.isKid()) ? 'Erase Music Quest progress? This laptop is connected, so his synced Music Quest progress is erased too. (The shared wallet stays.)' : 'Erase Music Quest progress on this device? (Shared wallet stays.)')) { var pin = S().pin; MQ.resetProgress(); MQ.P.settings.pin = pin; MQ.save(); MQ.home(); } } }, 'Reset Music Quest progress'),
     ]));
     body.appendChild(h('p.small', 'Privacy: everything stays in this browser (progress, lesson data, recordings). Nothing is uploaded. The microphone is used only while a mic step is open.'));
     body.appendChild(h('p.small', MQ.CREDIT));
@@ -3472,7 +3525,7 @@
     } catch (e) { MQ.logError(e); }
     window.addEventListener('familysync:update', function (e) { S.onUpdate((e && e.detail) || {}); });
     // his own progress written by another tab (a first connect that downloaded his cloud progress)
-    window.addEventListener('storage', function (e) { if (e && e.key === PROGRESS && S.connected() && e.newValue !== JSON.stringify(MQ.P)) S.stale(); });
+    window.addEventListener('storage', function (e) { if (e && e.key === MQ.who.key(PROGRESS) && MQ.who.loaded !== 'view' && S.connected() && e.newValue !== JSON.stringify(MQ.P)) S.stale(); });
     MQ.on('screen', function () { if (S.role() !== bannerRole) S.mountBanner(); S.onCalm(); S.summary(); });
     S.mountBanner();
     S.summary();
@@ -3484,7 +3537,7 @@
     var keys = d.keys || [];
     S.lastUpdate = d;
     // a connect may have downloaded his cloud progress: never save the copy in memory over it; reload when calm
-    if (d.source === 'connect' || keys.indexOf(PROGRESS) >= 0) S.stale();
+    if (MQ.who.loaded !== 'grownup' && (d.source === 'connect' || keys.indexOf(PROGRESS) >= 0)) S.stale(); // the Grown-up's own run is not in the cloud
     if (keys.indexOf('familyApps.look.v1') >= 0) { var sk = S.look(); if (sk && MQ.P.settings.look !== sk) { MQ.P.settings.look = sk; S.pending.look = true; } }
     if (keys.indexOf(LESSONS) >= 0 || keys.indexOf('familyApps.pin.v1') >= 0 || keys.indexOf('familyApps.rewards.v1') >= 0 || keys.indexOf('familyApps.sync.v1') >= 0) S.pending.refresh = true;
     if (keys.indexOf('familyApps.sync.v1') >= 0) S.mountBanner();
@@ -3575,13 +3628,13 @@
     return { week: week, total: total, lastActive: Date.now(), weekOf: wsKey };
   };
   S.summary = function () {
-    var f = FS(); if (!f || !S.isKid() || !MQ.P) return false;
+    var f = FS(); if (!f || !S.isKid() || !MQ.P || !MQ.who.earns()) return false; // only his own run feeds his weekly summary
     try { var s = S.buildSummary(MQ.P); return f.writeSummary('music', { week: s.week, total: s.total, lastActive: s.lastActive }); } catch (e) { MQ.logError(e); return false; }
   };
 
   // ---------- practice minutes: counted by the family wallet (1.3) for all apps, read with FW.timeToday() ----------
   function FWt() { var f = window.FamilyWallet; return f && typeof f.timeToday === 'function' ? f : null; }
-  S.practiceMinutesToday = function () { var f = FWt(); if (f) { try { var t = f.timeToday(); return (t.apps && t.apps.music) || 0; } catch (e) { MQ.logError(e); } } return Math.round(((MQ.P.practice.secs || {})[MQ.today()] || 0) / 60); };
+  S.practiceMinutesToday = function () { if (MQ.who.loaded === 'grownup') return MQ.who.minutesToday(); var f = FWt(); if (f) { try { var t = f.timeToday(); return (t.apps && t.apps.music) || 0; } catch (e) { MQ.logError(e); } } return Math.round(((MQ.P.practice.secs || {})[MQ.today()] || 0) / 60); };
   /** this week's music minutes per day (Sun..Sat) from the wallet; older data from the v2.0 counter */
   S.weekMinutes = function (P, ws) {
     var out = {}, f = FWt(), wk = null; try { wk = f && f.timeWeek ? f.timeWeek(0) : null; } catch (e) { wk = null; }
@@ -3638,6 +3691,206 @@
   MQ.archivedSongs = function () { var a = MQ.store.get(ARCHIVE, []); return Array.isArray(a) ? a : []; };
 })();
 
+/* 18-who.js */
+/* Music Quest — who's playing: the kid (default) or the Grown-up (family-wallet 1.4.1 FamilyWallet.player).
+   The Grown-up plays its own run (the "@gp" copy of musicQuest.v1, saved on this device only), starts with a placement
+   choice, has every unit open and never earns anything. On a grown-up device his run is view-only. The switch itself
+   (family PIN on his laptop, one tap back) and the top-bar badge come from the shared module. */
+(function () {
+  'use strict';
+  var MQ = window.MQ, h = MQ.h, WHO = MQ.who;
+  function FW() { return window.FamilyWallet || null; }
+  function P() { return WHO.api(); }
+
+  /** his nickname as typed on this device (read from his copy, never written) */
+  WHO.kidName = function () {
+    var n = null;
+    try {
+      var fs = window.FamilySync, raw = fs && typeof fs.kidValue === 'function' ? fs.kidValue(MQ.progressKey) : null;
+      var his = raw ? JSON.parse(raw) : MQ.store.kidGet(MQ.progressKey, null);
+      n = his && his.nickname;
+    } catch (e) { n = null; }
+    return typeof n === 'string' && n.trim() ? n.trim().slice(0, 16) : null;
+  };
+  WHO.kidLabel = function () { return WHO.kidName() || 'the kid player'; };
+
+  // ---------- the PIN stays shared: his copy holds the app's own PIN (used only when no family PIN is set) ----------
+  WHO.pinHash = function () {
+    if (WHO.loaded === 'kid' && MQ.P) return MQ.P.settings.pin || null;
+    var his = MQ.store.kidGet(MQ.progressKey, null);
+    return (his && his.settings && his.settings.pin) || null;
+  };
+  WHO.setPinHash = function (hash) {
+    if (WHO.loaded === 'kid' && MQ.P) { MQ.P.settings.pin = hash; MQ.save(); return; }
+    var his = MQ.store.kidGet(MQ.progressKey, null);
+    if (!his || typeof his !== 'object') return; // no run of his on this device: nothing to keep a PIN in
+    his.settings = his.settings || {}; his.settings.pin = hash;
+    MQ.store.kidSet(MQ.progressKey, his);
+  };
+  /** the switch's PIN check when no family PIN is set: the same PIN the ⚙ pad checks */
+  WHO.checkPin = function (pin) { var hp = WHO.pinHash(); return !!(hp && MQ.parent && MQ.parent.hashPin(String(pin)) === hp); };
+
+  // ---------- switching: reload (a preview keeps its memory-only state and re-initializes in place) ----------
+  var pending = false;
+  WHO.inPlace = function () { return !MQ.storageOK || !!window.MQ_PREVIEW; };
+  WHO.PREVIEW_PIN = '2468';
+  WHO.switched = function () {
+    if (WHO.inPlace()) { MQ.reinit(); return; }
+    try { window.location.reload(); } catch (e) { MQ.reinit(); }
+  };
+  /** the player changed under us (a switch, or his laptop's 30-minute return): freeze saves, then switch at a calm moment */
+  WHO.onChanged = function () {
+    if (!WHO.changed()) return;
+    MQ.staleProgress = true;
+    if (MQ.sync && !MQ.sync.calm()) { pending = true; return; }
+    pending = false; WHO.switched();
+  };
+  MQ.on('screen', function () { if (pending || WHO.changed()) WHO.onChanged(); });
+  MQ.reinit = function () {
+    MQ.staleProgress = false;
+    MQ.P = MQ.load();
+    if (MQ.v2) MQ.v2.ensure(MQ.P);
+    if (MQ.sync && MQ.sync.preBoot) MQ.sync.preBoot();
+    MQ.applyLook();
+    WHO.banner();
+    WHO.startScreen();
+  };
+  /** first screen for the player now playing */
+  WHO.startScreen = function () {
+    if (WHO.loaded === 'grownup' && MQ.P.gp && !MQ.P.gp.start) { MQ.go('gpStart', {}, { replace: true }); return; }
+    if (WHO.loaded === 'view' && !MQ.P.nickname) MQ.P.nickname = WHO.kidName() || 'Hero'; // in memory only
+    if (MQ.P.nickname) MQ.home(); else MQ.go('welcome', {}, { replace: true });
+  };
+  WHO.boot = function () {
+    var f = FW();
+    if (f && typeof f.configure === 'function' && P()) { try { f.configure({ checkPin: WHO.checkPin }); } catch (e) { MQ.logError(e); } }
+    window.addEventListener('familyplayer:change', function () { WHO.onChanged(); });
+    document.addEventListener('visibilitychange', function () { if (!document.hidden && WHO.changed()) WHO.onChanged(); });
+    window.addEventListener('focus', function () { if (WHO.changed()) WHO.onChanged(); });
+    // the first tap or key after his laptop's 30-minute return: switch before anything counts or saves
+    ['pointerdown', 'keydown'].forEach(function (ev) { document.addEventListener(ev, function () { if (WHO.changed()) WHO.onChanged(); }, true); });
+    setInterval(function () { if (WHO.changed()) WHO.onChanged(); }, 60000);
+    // the single-file preview has no family: a made-up PIN lets a visitor try the switch (memory only, preview only)
+    if (WHO.inPlace() && window.MQ_PREVIEW && WHO.loaded === 'kid' && !WHO.pinHash() && MQ.parent) WHO.setPinHash(MQ.parent.hashPin(WHO.PREVIEW_PIN));
+    WHO.banner();
+  };
+
+  // ---------- view-only banner (his run on a grown-up device) ----------
+  WHO.banner = function () {
+    var app = document.getElementById('app'), tb = document.getElementById('topbar'); if (!app || !tb) return;
+    var b = document.getElementById('whoBanner');
+    if (WHO.loaded !== 'view') { if (b) b.remove(); return; }
+    if (!b) { b = h('div#whoBanner.who-banner', { role: 'status' }); app.insertBefore(b, tb); }
+    var n = WHO.kidName();
+    b.textContent = ''; b.appendChild(MQ.ico('eye')); // the icon system, never an emoji font
+    b.appendChild(document.createTextNode(' Viewing ' + (n ? n + '\u2019s' : 'his') + ' run · view only'));
+  };
+
+  // ---------- the Grown-up's own stats: lessons done (counted by the module) and how far it got ----------
+  var counted = null;
+  var RESULT = { lessonDone: 1, bossWin: 1, placementDone: 1, questDone: 1, songResult2: 1, planDone: 1, recBelt: 1 };
+  function isLesson(spec) { if (spec.name === 'unitDone') { var r = MQ.learn.lastResult; return !!(r && (r.mode === 'check' || r.mode === 'mem' || r.mode === 'review')); } return !!RESULT[spec.name]; }
+  MQ.on('screen', function (spec) {
+    if (!spec || WHO.loaded !== 'grownup' || !WHO.isGrownup()) return;
+    if (isLesson(spec) && counted !== spec.params) { counted = spec.params; var f = FW(); try { if (f && f.finishUnit) f.finishUnit('music', 'Grown-up: ' + spec.name); } catch (e) { MQ.logError(e); } }
+    WHO.report();
+  });
+  var lastReport = '';
+  WHO.mastery = function () {
+    var LN = MQ.learn, c = LN.counts(), Pp = MQ.P || {};
+    var U = (Pp.learn && Pp.learn.units) || {}, passedHere = Object.keys(U).filter(function (k) { return U[k] && U[k].graduated && !U[k].testedOut; }).length; // tested-out units are not lessons done
+    var lessons = passedHere + Object.keys((Pp.path || {}).lessons || {}).filter(function (k) { return Pp.path.lessons[k] && Pp.path.lessons[k].done; }).length +
+      Object.keys(Pp.songs2 || {}).filter(function (k) { return (Pp.songs2[k] || {}).bestStars > 0; }).length;
+    return { mastered: c.passed, learning: c.learning, of: LN.lane('read').length + LN.lane('count').length, lessons: lessons };
+  };
+  WHO.report = function () {
+    var p = P(); if (!p || !WHO.isGrownup() || WHO.loaded !== 'grownup') return false;
+    var m = WHO.mastery(), sig = JSON.stringify(m);
+    if (sig === lastReport) return false;
+    lastReport = sig;
+    try { return p.reportMastery('music', m); } catch (e) { MQ.logError(e); return false; }
+  };
+  WHO.minutesToday = function () { var p = P(); try { var s = p ? p.stats() : null; return s ? ((s.today.apps || {}).music || {}).minutes || 0 : 0; } catch (e) { return 0; } };
+  WHO.minutesWeek = function () { var p = P(); try { return p ? p.stats().week.minutes || 0 : 0; } catch (e) { return 0; } };
+
+  // ---------- one PIN entry: the PIN he just typed to open the grown-ups corner (memory only, never stored) ----------
+  // For 2 minutes after the corner opened with the PIN in this tab, "Grown-up player" switches with that PIN; after
+  // that (and on every other path) the module's own PIN sheet asks again.
+  var held = null, heldAt = 0, heldTimer = 0, HOLD_MS = 120000;
+  WHO.holdPin = function (pin) { held = String(pin || ''); heldAt = Date.now(); clearTimeout(heldTimer); heldTimer = setTimeout(WHO.dropPin, HOLD_MS); };
+  WHO.dropPin = function () { held = null; heldAt = 0; clearTimeout(heldTimer); };
+  WHO.freshPin = function () { return held && Date.now() - heldAt <= HOLD_MS ? held : null; };
+
+  // ---------- "Who's playing?" (the grown-ups corner) ----------
+  WHO.card = function () {
+    var f = FW(), p = P();
+    var card = h('div.whocard', { 'data-key': 'whocard' });
+    if (!f || !p || typeof f.mountPlayerSwitch !== 'function') return null;
+    var m = WHO.mode();
+    var now = m === 'grownup' ? '👤 Grown-up' : m === 'view' ? '👁 ' + WHO.kidLabel() + ' (view only)' : '🧒 ' + WHO.kidLabel();
+    card.appendChild(h('h2.whotitle', 'Who\u2019s playing?'));
+    card.appendChild(h('p.whonow', ['Now: ', h('b', now)]));
+    var row = h('div.whorow');
+    var sw = h('span.whoswitch');
+    var mount = null;
+    try { mount = f.mountPlayerSwitch(sw, { kidLabel: WHO.kidLabel(), onSwitch: function () { WHO.onChanged(); } }); } catch (e) { MQ.logError(e); }
+    // the corner was just unlocked with the PIN: switch with it (no second PIN); otherwise the module's sheet asks
+    sw.addEventListener('click', function (e) {
+      var pin = WHO.freshPin();
+      if (!pin || WHO.mode() !== 'kid' || !(p.needsPin && p.needsPin())) return;
+      e.preventDefault(); e.stopPropagation();
+      WHO.dropPin();
+      p.set('grownup', { pin: pin }).then(function (r) { if (r && r.ok) WHO.onChanged(); else if (mount && mount.openPin) mount.openPin(); }, function () { if (mount && mount.openPin) mount.openPin(); });
+    }, true);
+    row.appendChild(sw);
+    if (m === 'grownup') row.appendChild(h('button.btn', { 'data-key': 'gpstats', onclick: function () { try { f.openPlayerStats({ kidLabel: WHO.kidLabel(), onSwitch: function () { WHO.onChanged(); } }); } catch (e) { MQ.logError(e); } } }, '📊 My stats'));
+    card.appendChild(row);
+    if (m === 'grownup') {
+      var mm = WHO.mastery();
+      card.appendChild(h('p.whostats', '⏱ ' + MQ.plural(WHO.minutesToday(), 'minute') + ' today · 🎓 ' + MQ.plural(mm.lessons, 'lesson') + ' done · ' + mm.mastered + ' of ' + mm.of + ' units learned'));
+    }
+    if (window.MQ_PREVIEW) card.appendChild(h('p.whonote', 'Preview PIN: ' + WHO.PREVIEW_PIN));
+    card.appendChild(h('p.whonote', m === 'view' ? 'This is a grown-up device: his run is view only here.' : 'Grown-up progress is saved on this device only. It never earns rewards or changes his run.'));
+    return card;
+  };
+
+  // ---------- his Treasure room and Market are his: the Grown-up sees its own stats instead ----------
+  ['treasure', 'market'].forEach(function (n) {
+    var orig = MQ.screens[n]; if (!orig) return;
+    MQ.screens[n] = function (p) {
+      if (WHO.loaded !== 'grownup') return orig(p);
+      var el = h('div.card.center', [h('h1.title', n === 'market' ? '🛒 Market' : '💎 Treasure room'), h('p.say', 'The Treasure room and Market belong to ' + WHO.kidLabel() + '\u2019s run.'), WHO.card()]);
+      return { el: el, title: n === 'market' ? 'Market' : 'Treasure', bg: 'kakariko', music: null, learning: false };
+    };
+  });
+
+  // ---------- the Grown-up's first start: where to begin (everything stays open either way) ----------
+  MQ.screens.gpStart = function () {
+    var LN = MQ.learn, order = LN.order();
+    function start(level) {
+      var n = level === 'middle' ? Math.round(order.length / 3) : level === 'advanced' ? Math.round(order.length * 2 / 3) : 0;
+      var at = new Date().toISOString();
+      order.slice(0, n).forEach(function (u) { var w = LN.stw(u.id); if (!w.graduated) { w.graduated = at; w.mastered = at; w.testedOut = true; } });
+      MQ.P.gp = { start: level, at: at };
+      MQ.save(); WHO.report();
+      MQ.audio.sfx('select');
+      if (level === 'check') MQ.go('placementAsk', {}, { replace: true }); else MQ.home();
+    }
+    var el = h('div.card.center.gpstart', [
+      h('h1.title', '👤 Grown-up player'),
+      h('p.say', 'Your own run. It earns no rewards and never changes ' + WHO.kidLabel() + '\u2019s.'),
+      h('p.say', 'Where do you want to start? Every unit stays open.'),
+      h('div.menu', [
+        h('button.btn.big.primary', { 'data-key': 'gp-beginner', onclick: function () { start('beginner'); } }, '🌱 From the beginning'),
+        h('button.btn.big', { 'data-key': 'gp-middle', onclick: function () { start('middle'); } }, '🎵 Skip ahead: middle units'),
+        h('button.btn.big', { 'data-key': 'gp-advanced', onclick: function () { start('advanced'); } }, '🎼 Skip ahead: advanced units'),
+        h('button.btn.big', { 'data-key': 'gp-check', onclick: function () { start('check'); } }, '🦉 Check my level'),
+      ]),
+    ]);
+    return { el: el, title: 'Grown-up player', bg: 'kakariko', music: 'village', learning: false };
+  };
+})();
+
 /* 29-icons.js */
 /* Music Quest v2 — SVG icons. Every emoji the app shows in its own screens is swapped for a small inline SVG icon
    (currentColor), so titles, buttons, chips and feedback look the same in every browser, with or without an emoji font. */
@@ -3670,6 +3923,10 @@
     timer: '<circle ' + S + ' cx="12" cy="13.5" r="7.5"/><path ' + S + ' d="M12 13.5V9.5M9.5 2.5h5M12 2.5V6"/>',
     target: '<circle ' + S + ' cx="12" cy="12" r="9"/><circle ' + S + ' cx="12" cy="12" r="5"/><circle ' + F + ' cx="12" cy="12" r="1.8"/>',
     eye: '<path ' + S + ' d="M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12z"/><circle ' + F + ' cx="12" cy="12" r="3"/>',
+    person: '<circle ' + S + ' cx="12" cy="8" r="4"/><path ' + S + ' d="M4 20.5c1.5-4 4.5-6 8-6s6.5 2 8 6"/>',
+    child: '<circle ' + S + ' cx="12" cy="9.5" r="5"/><path ' + S + ' d="M10 12.2c1.1.9 2.9.9 4 0M5 21c1.3-2.8 3.9-4.2 7-4.2s5.7 1.4 7 4.2"/><circle ' + F + ' cx="10" cy="9" r=".9"/><circle ' + F + ' cx="14" cy="9" r=".9"/>',
+    chart: '<path ' + S + ' d="M3 20.5h18M6 20.5v-7M11 20.5V5M16 20.5v-10"/>',
+    sprout: '<path ' + S + ' d="M12 21v-9M12 12c0-4 3-7 8-7 0 4-3 7-8 7zM12 14.5c0-3-2.5-5.5-7-5.5 0 3 2.5 5.5 7 5.5z"/>',
     hush: '<path ' + S + ' stroke-width="2.4" d="M9.5 3.5l4.5 5-3.5 4 4 5c-2.5-1-4.5 0-4 2.5"/>',
     star: '<path ' + F + ' d="M12 2.2l2.9 6.3 6.9.7-5.2 4.6 1.5 6.8L12 17.1 5.9 20.6l1.5-6.8L2.2 9.2l6.9-.7z"/>',
     sad: '<circle ' + S + ' cx="12" cy="12" r="9"/><circle ' + F + ' cx="9" cy="10" r="1.2"/><circle ' + F + ' cx="15" cy="10" r="1.2"/><path ' + S + ' d="M8.5 16.5c2-1.5 5-1.5 7 0"/>',
@@ -3718,6 +3975,7 @@
     '😕': 'sad', '🙂': 'ok', '😃': 'happy', '🎤': 'mic', '⌨': 'keyboard', '🥋': 'belt', '🧭': 'compass', '🤔': 'why', '🫱': 'handR', '🫲': 'handL',
     '⬆': 'up', '⬇': 'down', '↗': 'upright', '↘': 'downright', '🎵': 'note', '🎶': 'notes', '♪': 'note', '🗺': 'map', '🕷': 'spider', '🔔': 'bell',
     '🔤': 'abc', '✨': 'sparkle', '🌲': 'pine', '🦉': 'owl', '💎': 'gem', '🔌': 'usb', '⏸': 'stop', '✏': 'pencil', '🎸': 'guitar', '🛒': 'cart', '⋯': 'dots', '←': 'back', '♩': 'note', '🪙': 'coin',
+    '👤': 'person', '🧒': 'child', '👁': 'eye', '📊': 'chart', '🌱': 'sprout', // v2.2 who's playing
   };
   MQ.ICON_MAP = MAP;
   var keys = Object.keys(MAP).sort(function (a, b) { return b.length - a.length; });
@@ -5079,7 +5337,10 @@
   LN.stw = stw;
   var MEM = [['d1', 1], ['d3', 3], ['d7', 7]];
   LN.MEM = MEM;
-  function addDays(iso, n) { var d = MQ.parseDay(iso.slice(0, 10)); d.setDate(d.getDate() + n); return MQ.today(d); }
+  // n LOCAL days after a stored time: an ISO timestamp is UTC (in a Pacific evening its date part is already tomorrow),
+  // so take the local day of that moment; a plain "YYYY-MM-DD" is already a local day
+  function localDay(iso) { var s = String(iso || ''); if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return MQ.parseDay(s); var t = new Date(s); return isNaN(t.getTime()) ? MQ.parseDay(s.slice(0, 10)) : new Date(t.getFullYear(), t.getMonth(), t.getDate()); }
+  function addDays(iso, n) { var d = localDay(iso); d.setDate(d.getDate() + n); return MQ.today(d); }
   LN.memDue = function (id) {
     var s = LN.st(id); if (!s.graduated || s.mastered) return null;
     var mem = s.mem || {};
@@ -5101,7 +5362,7 @@
   /** the next step for a unit: quick | learn | try | check | mem | locked | done */
   LN.next = function (id) {
     var s = LN.st(id), md = LN.memDue(id);
-    if (s.graduated) { if (md && md.ready) return 'mem'; if (s.review) return 'review'; return 'locked'; }
+    if (s.graduated) { if (md && md.ready) return 'mem'; if (s.review || MQ.who.loaded === 'grownup') return 'review'; return 'locked'; }
     if (!s.quick) return 'quick';
     if (s.quick.score === 3) return 'check';
     if (!s.learned) return 'learn';
@@ -5162,7 +5423,7 @@
         h('button.btn.primary.big', { disabled: step === 'locked', onclick: function () { MQ.audio.sfx('select'); LN.open(u.id, step); } }, label),
         h('button.btn.arrow', { 'aria-label': 'Next unit', disabled: idx === order.length - 1, onclick: function () { MQ.go('learn', { idx: idx + 1 }, { replace: true }); } }, '▶'),
       ]),
-      st === 'mastered' ? h('div.actions', [h('button.btn', { onclick: function () { MQ.parent.askPin('A grown-up confirms this unit?').then(function (ok) { if (!ok) return; var w = stw(u.id); w.confirmed = new Date().toISOString(); MQ.save(); V.earnOnce('unit:' + u.id + ':confirmed', 1, 'Confirmed: ' + u.title); MQ.refresh(); }); } }, '👏 Grown-up: confirm')]) : null,
+      st === 'mastered' && MQ.who.loaded === 'kid' ? h('div.actions', [h('button.btn', { onclick: function () { MQ.parent.askPin('A grown-up confirms this unit?').then(function (ok) { if (!ok) return; var w = stw(u.id); w.confirmed = new Date().toISOString(); MQ.save(); V.earnOnce('unit:' + u.id + ':confirmed', 1, 'Confirmed: ' + u.title); MQ.refresh(); }); } }, '👏 Grown-up: confirm')]) : null,
     ]);
     return { el: el, title: 'Learn: Read & Count', bg: u.lane === 'read' ? 'temple_of_time' : 'kakariko', music: 'field', learning: false };
   };
@@ -5806,7 +6067,7 @@
   function showFind() {
     var c = MQ.current(); if (!c || c.graded || !findQ.length || shownOn === c) return;
     shownOn = c; var s = findQ.shift();
-    var t = h('div.findtoast', { role: 'status' }, [MQ.ico('spider', 'big'), h('span', [h('b', MQ.word('skulltula') + '! '), s.name + ' · +1 ♪'])]);
+    var t = h('div.findtoast', { role: 'status' }, [MQ.ico('spider', 'big'), h('span', [h('b', MQ.word('skulltula') + '! '), s.name + (MQ.who.earns() ? ' · +1 ♪' : '')])]);
     document.body.appendChild(t); MQ.audio.sfx('secret');
     setTimeout(function () { t.classList.add('show'); }, 10);
     setTimeout(function () { t.classList.remove('show'); setTimeout(function () { t.remove(); }, 300); }, 3200);
@@ -6265,7 +6526,7 @@ window.MQ_SONGS2 = [
     if (f && typeof f.mountTodayChip === 'function') {
       var skin = MQ.wallet.skin ? MQ.wallet.skin() : undefined;
       if (chip && chip.skin !== skin) { try { if (chip.api && chip.api.destroy) chip.api.destroy(); } catch (e) {} chip = null; }
-      if (!chip) { var holder = h('span.tb-chip'); try { chip = { holder: holder, skin: skin, api: f.mountTodayChip(holder, { app: 'music', skin: skin }) }; } catch (e) { MQ.logError(e); chip = null; } }
+      if (!chip) { var holder = h('span.tb-chip'); try { chip = { holder: holder, skin: skin, api: f.mountTodayChip(holder, { app: 'music', skin: skin, kidLabel: MQ.who.kidLabel(), onSwitch: function () { MQ.who.onChanged(); } }) }; } catch (e) { MQ.logError(e); chip = null; } }
       if (chip) { el.appendChild(chip.holder); return chip.api; }
     }
     var mins = MQ.sync ? MQ.sync.practiceMinutesToday() : 0;
@@ -6310,7 +6571,7 @@ window.MQ_SONGS2 = [
     var steps = data ? L2.buildPlan(data) : [], done = steps.filter(function (s) { return (pd.steps || {})[s.id]; }).length;
     var t = MQ.v21Continue();
     var f = window.FamilyWallet, panel = null;
-    if (f && typeof f.mountTimeToday === 'function') { panel = h('div.timepanel'); try { f.mountTimeToday(panel, { app: 'music', skin: MQ.wallet.skin ? MQ.wallet.skin() : undefined }); } catch (e) { MQ.logError(e); panel = null; } }
+    if (f && typeof f.mountTimeToday === 'function' && MQ.who.loaded === 'kid') { panel = h('div.timepanel'); try { f.mountTimeToday(panel, { app: 'music', skin: MQ.wallet.skin ? MQ.wallet.skin() : undefined }); } catch (e) { MQ.logError(e); panel = null; } }
     var el = h('div.card.center.today', [
       h('h1.title', ['⏱ ', 'Today']),
       panel,
@@ -6326,6 +6587,8 @@ window.MQ_SONGS2 = [
 
   /** the family rule in words, from the wallet (the parent can change it) */
   function tokenRule() {
+    if (MQ.who.loaded === 'grownup') return 'Your own minutes · no tokens';
+    if (MQ.who.loaded === 'view') return 'View only';
     var f = window.FamilyWallet, t = {}; try { if (f && f.timeToday) t = f.timeToday() || {}; } catch (e) {}
     var s = 'Every ' + (t.perMinutes || 10) + ' minutes = 1 🪙 (up to ' + (t.dailyMax || 6) + ' a day).';
     if (t.missedRule) s += ' Under ' + (t.missedGoal || 20) + ' minutes in a day: −' + (t.missedTake || 2) + ' 🪙.';
@@ -6449,7 +6712,8 @@ window.MQ_SONGS2 = [
       navigator.permissions.query({ name: 'midi' }).then(function (r) { if (r.state === 'granted') MQ.midi.init(); }).catch(function () {});
     }
     window.addEventListener('resize', function () { var c = MQ.current(); if (c) MQ.setScene(c.bg || 'kokiri'); });
-    if (MQ.P.nickname) MQ.home(); else MQ.go('welcome', {}, { replace: true });
+    MQ.who.boot();
+    MQ.who.startScreen(); // his Home (or welcome); the Grown-up's placement on its first start
     MQ.openHash = function () { var hs = decodeURIComponent((location.hash || '').replace(/^#\/?/, '')).split('?')[0]; if (hs && hs !== 'home' && MQ.screens[hs] && MQ.P.nickname) MQ.go(hs, {}); };
     MQ.openHash(); window.addEventListener('hashchange', MQ.openHash);
     if (MQ.iconsStart) MQ.iconsStart();

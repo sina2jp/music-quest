@@ -1,7 +1,8 @@
 # Music Quest
 
 A calm, step-by-step music learning web app for a 9-year-old who takes piano lessons and plays the recorder.
-Version 2.1 ("Simple & clear") follows the family UI rules shared by all four family apps:
+Version 2.2 adds the **Grown-up player** (below) and the family modules 1.4 (`family-wallet.js` 1.4.1, `family-sync.js`
+1.3.3). Version 2.1 ("Simple & clear") follows the family UI rules shared by all the family apps:
 
 - **Home:** one big **Continue** (today's next step: Today's Practice Plan from the lesson code, then the next Learn
   step), three doors (**Learn: Read & Count**, **Play Songs**, **My Lessons**) and **More**.
@@ -45,6 +46,25 @@ improves, a finished practice plan pays once a day, and practice minutes earn ti
 - Progress, lesson data and recordings stay in the browser (and, if connected, in the family's own Family Sync).
 - No game melodies are included. Fan art inspired by The Legend of Zelda: Ocarina of Time. Not affiliated with or endorsed by Nintendo.
   A switchable original look ("Starlit Grove") uses no game names.
+
+## Grown-up player (v2.2)
+A grown-up can play every part of Music Quest as their own run, completely apart from his.
+- **Who's playing?** sits at the top of the Parent corner (⚙ + PIN). On his laptop, switching to the Grown-up needs the
+  family PIN (the app's own PIN when no family PIN is set); back to him is one tap. The PIN typed to open the corner
+  counts for the switch for 2 minutes (held in memory only, never stored), so it is asked once; after that the
+  module's PIN sheet asks again. After 30 idle minutes his laptop goes
+  back to him by itself. While the Grown-up plays, the top bar shows "👤 Grown-up" and the Grown-up's own minutes.
+- On a grown-up device (Family Sync role grownup) the app opens as the Grown-up; his run can be viewed there, read-only
+  ("Viewing …'s run · view only"; nothing is saved).
+- The Grown-up's progress is saved on this device only: `musicQuest.v1@gp`, `musicQuest.songArchive.v1@gp` and the
+  IndexedDB database `musicQuest@gp`. His keys are never renamed, migrated or written by the Grown-up. Shared and unchanged:
+  `musicQuest.myLessons.v1` (the lesson setup), every `familyApps.*` key, the PIN and the look.
+- Grown-up play earns no shards, rupees or tokens, never counts toward his minutes, tokens, mastery, graduation, finds,
+  Market or the Hub's weekly summary. Instead it has its own stats (minutes today, lessons done, units learned).
+- The Grown-up starts with a placement choice (from the beginning, skip to the middle or advanced units, or Check my level);
+  every Learn unit, recorder belt and song stays open for it.
+- All app storage goes through one wrapper (`MQ.who` + `MQ.store` in `src/00-core.js`, built on `FamilyWallet.player`);
+  the screens and rules live in `src/18-who.js`.
 
 ## Parent corner
 Gear > Grown-ups (PIN). Tabs: My Lessons data, Learn units (confirm mastered units, unlock review), Rewards, Family sync,
@@ -93,10 +113,20 @@ copy over it. Recordings never leave the laptop. Not connected = no network call
 The progress key is kept small (recent 60 days in detail, older days as monthly totals, older songs in a local archive).
 
 ## Develop
-`node tools/build.mjs` builds `dist/` and a single-file `preview/index.html` (one nonce-able boot script; the rest loads as
-`blob:` scripts, no eval). Tests live in `tests/`.
+`node tools/build.mjs` builds `dist/` and a single-file `preview/index.html` (plain parser-inserted inline scripts, the two
+family modules minified for the preview only, no eval). Its inputs that are not in this zip (the shared kit, the extra art,
+fonts and preview-sized images) can be restored from a published dist and preview with
+`node tools/restore-inputs.mjs <distDir> [previewHtml] [outDir]`; then `MQ_KIT=… MQ_ART_DIR=… MQ_FONTS=… MQ_VERSION=<stamp>
+node tools/build.mjs` rebuilds the dist byte-for-byte. Tests live in `tests/` (`bash tests/run-all.sh`).
 
 ## Tests (headless Chromium via playwright-core + @sparticuz/chromium)
+- `node tests/grownup.mjs` — the Grown-up player at 1440×900 and 390×844: his keys, wallet, minutes and tokens stay
+  byte-identical while the Grown-up plays a unit through the normal earning path; both runs survive switching; the PIN gate
+  (a wrong PIN is refused) and one tap back; placement; every unit and belt open; no rewards shown; a grown-up device opens
+  as the Grown-up and his run is view-only there; the 30-minute return never saves the Grown-up's state into his keys.
+- `node tests/grownup-sync.mjs` — Family Sync on the local mock of the real backend: no `@gp` key reaches the backend or the
+  grown-up laptop's mirror, his cloud progress is unchanged by the Grown-up's play, and his newer progress from a second
+  laptop arrives while the Grown-up keeps playing (its `@gp` copy untouched).
 - `node tests/home21.mjs` — v2.1 Home (Continue + 3 doors + More), the shared top bar, Continue with and without a lesson
   code, each door, the ⚙ PIN, the ⏱ chip, and deep links / old screen names, at 1440×900 and 390×844.
 - `node tests/reach.mjs` — every feature opens in at most 2 real taps from Home (both sizes).

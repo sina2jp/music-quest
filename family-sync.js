@@ -1,6 +1,27 @@
 /*!
- * family-sync.js 1.2.0 - Family Sync for Math Arena, Language Quest, Code Quest, Music Quest and the Family Hub.
+ * family-sync.js 1.3.0 - Family Sync for Math Arena, Language Quest, Code Quest, Music Quest, Grammar & Spelling Quest,
+ * Security Quest and the Family Hub.
  * Copy this file UNCHANGED into every app (same origin, same localStorage), like family-wallet.js. Vanilla JS, no deps.
+ *
+ * 1.3.3: syncNow() (and focus / online) asked for while a cycle runs now runs one more full cycle right after it,
+ *   instead of answering with the running one, which may not pull at all (a 10-s loop cycle pulls once a minute). The
+ *   grown-up's requests are applied after each pull (not on every loop cycle). Same data, same API.
+ * 1.3.2 (with family-wallet.js 1.4.1): the grown-up player. Keys ending in "@gp" (the grown-up's copy of an app's keys)
+ *   are local to the device: never pushed, never pulled, never merged into his progress. The player choice
+ *   (familyApps.player.v1) and the grown-up's stats (familyApps.gpStats.v1) are local too. writeSummary() writes nothing
+ *   while the grown-up plays. kidValue(key) reads his copy (the mirror on a grown-up device) for view-only screens.
+ *   Kid tabs apply the grown-up's requests and the Triforce set on every sync (an older tab stores those keys without
+ *   applying them, so "the key changed" is not a reliable trigger). Each app tab reports its module versions in
+ *   familyApps.appVersions.v1; newAppsReady() tells the Hub when every live app has 1.4.
+ * 1.3.1: grown-up requests that an older tab would apply wrongly go on keys older tabs never read: token adjustments
+ *   and excused days (familyApps.tokenRequests.v2; an older wallet counts only four apps' minutes, so it would cut a token
+ *   deduction short or drop it) and shard adjustments for the newer apps (familyApps.walletAdjust.v2). Requests an older
+ *   tab marked as failed (ok:false) are retried once by a tab that can apply them.
+ * 1.3 (with family-wallet.js 1.4): six apps. grammar (/grammar-quest/) and security (/security-quest/) are built in
+ *   (their summary and backup keys; each app still registers its own keys). The wallet merge keeps a shard total for any
+ *   app, also one this laptop has not seen yet. The Hub's Triforce set may name the new apps (rewards.v1.wallet
+ *   appsInSetExtra / perAppExtra, which older tabs never read). A kid tab pulls from its own cursor for the keys it knows,
+ *   so a tab that skips another app's keys (an older tab, or an app without that app's keys) cannot make it miss them.
  *
  * WHAT IT DOES
  *   A grown-up sets things up once in the Family Hub (/family/). His laptop connects once (the family link).
@@ -41,7 +62,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : typeof self !== 'undefined' ? self : this, function (root) {
   'use strict';
   function make() {
-    var VERSION = '1.2.0';
+    var VERSION = '1.3.3';
     var K = {
       config: 'familyApps.sync.v1', state: 'familyApps.sync.state.v1', mirror: 'familyApps.sync.mirror.v1',
       backup: 'familyApps.sync.backup.v1', lease: 'familyApps.sync.lease.v1',
@@ -51,8 +72,12 @@
       inventory: 'familyApps.inventory.v1', requestsDone: 'familyApps.requestsDone.v1', skin: 'hyruleKit.skin',
       health: 'familyApps.syncHealth.v1', devices: 'familyApps.devices.v1',
       time: 'familyApps.time.v1', tokenOps: 'familyApps.tokens.v1', device: 'familyApps.device.v1', lease2: 'familyApps.timeLease.v1', tokenReq: 'familyApps.tokenRequests.v1',
+      tokenReq2: 'familyApps.tokenRequests.v2', walletAdjust2: 'familyApps.walletAdjust.v2', // 1.3.1: read only by 1.3.1+ tabs
+      player: 'familyApps.player.v1', gpStats: 'familyApps.gpStats.v1', appVersions: 'familyApps.appVersions.v1', // 1.3.2
     };
-    var APPS = ['math', 'language', 'code', 'music'];
+    var APPS = ['math', 'language', 'code', 'music', 'grammar', 'security'];
+    var LEGACY_APPS = ['math', 'language', 'code', 'music']; // the apps family-sync 1.0-1.2 know
+    function validApp(a) { return typeof a === 'string' && /^[a-z][a-z0-9-]{1,20}$/.test(a) && a !== 'family' && a !== 'tokens' && a !== 'rupees'; }
     var LOOKS = { hyrule: 1, grove: 1 };
     var MAX_VALUE = 300000; // characters per key (the backend refuses more)
     var PIN_ITER = 120000;
@@ -160,14 +185,15 @@
       return r;
     }
     function isFamilyKey(k) { return !!(REG[k] && REG[k].group.indexOf('family') === 0); }
+    function isGpKey(k) { return /@gp$/.test(String(k || '')); } // 1.3.2: the grown-up player's copy of an app key: this device only
     function norm(x) { return typeof x === 'string' ? { key: x } : x && typeof x === 'object' && typeof x.key === 'string' ? x : null; }
     function register(app, spec) {
       app = String(app || '');
       if (!/^[a-z][a-z0-9-]{1,20}$/.test(app)) return false;
       spec = spec || {};
-      each(spec.settings, function (x) { x = norm(x); if (x && !isFamilyKey(x.key)) rule(x.key, 'grownup', app, x); });
-      each(spec.progress, function (x) { x = norm(x); if (x && !isFamilyKey(x.key)) rule(x.key, 'kid', app, x); });
-      each(spec.localOnly, function (x) { x = norm(x); if (x && !isFamilyKey(x.key)) rule(x.key, 'local', app, x); });
+      each(spec.settings, function (x) { x = norm(x); if (x && !isFamilyKey(x.key) && !isGpKey(x.key)) rule(x.key, 'grownup', app, x); });
+      each(spec.progress, function (x) { x = norm(x); if (x && !isFamilyKey(x.key) && !isGpKey(x.key)) rule(x.key, 'kid', app, x); });
+      each(spec.localOnly, function (x) { x = norm(x); if (x && !isFamilyKey(x.key) && !isGpKey(x.key)) rule(x.key, 'local', app, x); });
       if (typeof spec.score === 'function') group(app).score = spec.score;
       if (!REG[summaryKey(app)]) rule(summaryKey(app), 'kid', 'family:summary');
       if (!REG['familyApps.backup.' + app + '.v1']) rule('familyApps.backup.' + app + '.v1', 'kid', 'family:backup');
@@ -182,6 +208,11 @@
     rule(K.time, 'kid', 'family');
     rule(K.tokenOps, 'kid', 'family');
     rule(K.tokenReq, 'grownup', 'family'); // token adjustments + excused days from the Hub (a key older tabs never read)
+    rule(K.tokenReq2, 'grownup', 'family'); // 1.3.1: the same, from Hub 1.3 on (tabs before 1.3.1 never read it)
+    rule(K.walletAdjust2, 'grownup', 'family'); // 1.3.1: shard adjustments for apps older wallets do not know
+    rule(K.player, 'local', 'family:local'); // 1.3.2: who plays on this device
+    rule(K.gpStats, 'local', 'family:local'); // 1.3.2: the grown-up player's own stats (this device only)
+    rule(K.appVersions, 'kid', 'family'); // 1.3.2: module versions per laptop x app (the Hub unlocks the new apps' Triforce option)
     rule(K.device, 'local', 'family:local');
     rule(K.lease2, 'local', 'family:local');
     APPS.forEach(function (a) { rule(summaryKey(a), 'kid', 'family:summary'); });
@@ -193,10 +224,13 @@
       language: { progress: ['langQuest.state'], localOnly: ['langQuest.pin'] },
       code: { progress: ['codeQuest.progress.v1', 'codeQuest.settings.v1', 'codeQuest.secrets.v1', 'codeQuest.schema'], localOnly: ['codeQuest.parentPin.v1', 'codeQuest.usage.v1', 'familyApps.usage.v1'] },
       music: { settings: ['musicQuest.myLessons.v1'], progress: ['musicQuest.v1'] },
+      // 1.3: the two new apps register their own keys (FamilySync.register('grammar', { progress: [...], ... }))
+      grammar: { progress: [] },
+      security: { progress: [] },
     };
     APPS.forEach(function (a) { var b = BUILTIN[a]; b.current = false; register(a, b); });
     thisApp = '';
-    function ownerOf(k) { return REG[k] ? REG[k].owner : null; }
+    function ownerOf(k) { return isGpKey(k) ? 'local' : REG[k] ? REG[k].owner : null; }
     function keysOwnedBy(owner) { var out = []; for (var k in REG) if (REG[k].owner === owner) out.push(k); return out; }
 
     // ---------- config + state ----------
@@ -252,8 +286,8 @@
     }
     function currentApp() {
       if (thisApp) return thisApp;
-      var m = /\/(math-arena|language-quest|code-quest|music-quest|family)\//.exec((root.location && root.location.pathname) || '');
-      return m ? { 'math-arena': 'math', 'language-quest': 'language', 'code-quest': 'code', 'music-quest': 'music', family: 'hub' }[m[1]] : '';
+      var m = /\/(math-arena|language-quest|code-quest|music-quest|grammar-quest|security-quest|family)\//.exec((root.location && root.location.pathname) || '');
+      return m ? { 'math-arena': 'math', 'language-quest': 'language', 'code-quest': 'code', 'music-quest': 'music', 'grammar-quest': 'grammar', 'security-quest': 'security', family: 'hub' }[m[1]] : '';
     }
     function bodyFor(op, payload, c) {
       var body = { v: 1, op: op };
@@ -453,6 +487,21 @@
       }
       each(X.events, function (e) { if (!e) return; if (e.id) ids[e.id] = 1; count(e); var t = tms(e.at); if (t < oldest) oldest = t; });
       var trimmed = X.events.length >= MAXEV, added = 0;
+      // 1.3: an app total only Y has (X's wallet never counted that app, e.g. after a 1.2.0 merge or a newer app): start
+      // from Y's total (it includes Y's trimmed history), plus X's own events of that app that Y has not seen.
+      var fromY = {}, yIds = {}, yOldest = Infinity, yTrimmed = Y.events.length >= MAXEV;
+      each(Y.events, function (e) { if (!e) return; if (e.id) yIds[e.id] = 1; var t = tms(e.at); if (t && t < yOldest) yOldest = t; });
+      for (var yb in Y.totals || {}) {
+        if (yb === 'rupees' || X.totals[yb] || !validApp(yb) || !Y.totals[yb] || typeof Y.totals[yb] !== 'object') continue;
+        var base = { earned: Math.max(0, Number(Y.totals[yb].earned) || 0), spent: Math.max(0, Number(Y.totals[yb].spent) || 0) };
+        each(X.events, function (e) {
+          if (!e || e.app !== yb || e.kind === 'rupee' || e.kind === 'buy' || (e.id && yIds[e.id])) return;
+          if (yTrimmed && tms(e.at) < yOldest) return; // Y may have counted it before trimming it
+          var a = Math.round(Number(e.amount) || 0);
+          if (a >= 0) base.earned += a; else base.spent += -a;
+        });
+        X.totals[yb] = base; fromY[yb] = 1; more = true;
+      }
       Y.events.filter(function (e) { return e && e.id && !ids[e.id]; }).sort(function (p, q) { return tms(p.at) - tms(q.at); }).forEach(function (e) {
         if (trimmed && tms(e.at) < oldest) return; // may already be inside X's totals (X dropped it as old)
         var k = ckey(e), amt = Math.round(Number(e.amount) || 0), have = k ? counts[k] || 0 : 0;
@@ -470,7 +519,7 @@
         for (var f in e) ev[f] = e[f];
         ev.amount = amt;
         var bucket = ev.kind === 'rupee' || ev.kind === 'buy' ? 'rupees' : ev.app;
-        if (bucket === 'rupees' || APPS.indexOf(bucket) >= 0 || X.totals[bucket]) {
+        if (!fromY[bucket] && (bucket === 'rupees' || APPS.indexOf(bucket) >= 0 || X.totals[bucket] || validApp(bucket))) { // 1.3: any app, also one not seen here yet
           var tt = X.totals[bucket] || (X.totals[bucket] = { earned: 0, spent: 0 });
           if (amt >= 0) tt.earned += amt; else tt.spent += -amt;
         }
@@ -633,7 +682,7 @@
       [parse(Ls), parse(Cs)].forEach(function (o) { each(o && o.entries, function (e) { if (e && e.id) by[e.id] = e; }); });
       return backupJSON(keysOf(by).map(function (k) { return by[k]; }));
     }
-    var APP_RANK = { math: 0, language: 1, code: 2, music: 3 };
+    var APP_RANK = { math: 0, language: 1, code: 2, music: 3, grammar: 4, security: 5 }; // = the wallet's order (and the old 99+name order)
     function appOrder(a, b) { var ia = a in APP_RANK ? APP_RANK[a] : 99, ib = b in APP_RANK ? APP_RANK[b] : 99; return ia - ib || (a < b ? -1 : a > b ? 1 : 0); }
     /** familyApps.time.v1: each device grows only its own counters, so the merge is max per device x day x app (nothing
      *  doubles, nothing is lost); folded old days (one total per day) take the max and replace that day's device rows.
@@ -686,7 +735,24 @@
       keysOf(ops).sort().forEach(function (id) { out.ops[id] = ops[id]; });
       return JSON.stringify(out);
     }
+    /** familyApps.appVersions.v1: one entry per laptop x app; the newer entry wins. */
+    function mergeAppVersions(Ls, Cs) {
+      var a = parse(Ls), c = parse(Cs);
+      if (!a || typeof a !== 'object' || !a.devices) return Cs;
+      if (!c || typeof c !== 'object' || !c.devices) return Ls;
+      var out = { v: 1, devices: {} };
+      [a, c].forEach(function (o) {
+        for (var id in o.devices) {
+          var src = o.devices[id];
+          if (!src || typeof src !== 'object') continue;
+          var dst = out.devices[id] || (out.devices[id] = {});
+          for (var ap in src) { var e = src[ap]; if (e && typeof e === 'object' && (!dst[ap] || tms(e.at) > tms(dst[ap].at))) dst[ap] = e; }
+        }
+      });
+      return JSON.stringify(out);
+    }
     function mergerFor(k) {
+      if (k === K.appVersions) return mergeAppVersions;
       if (k === K.time) return mergeTimeLog;
       if (k === K.tokenOps) return mergeTokenOps;
       if (k === K.wallet) return mergeWallet;
@@ -924,22 +990,47 @@
       }
       return round();
     }
+    /** 1.3.2: the progress keys of the app in this tab (a grown-up device shows his run view-only from the mirror). */
+    function viewKeys() {
+      var g = thisApp && thisApp !== 'hub' && GROUPS[thisApp];
+      return g ? g.progress.filter(function (k) { return !isGpKey(k); }).slice().sort() : [];
+    }
     function dashboardKeys() {
       var out = [];
       for (var k in REG) if (REG[k].owner !== 'local' && REG[k].group !== 'family:backup' && (REG[k].group.indexOf('family') === 0 || REG[k].owner === 'grownup')) out.push(k);
       return out.sort();
     }
+    /** 1.3: the keys this tab knows (an app without another app's keys, or an older tab, knows fewer). */
+    function regSig() { var ks = []; for (var k in REG) if (REG[k].owner !== 'local') ks.push(k); return 'r' + hashStr(ks.sort().join(',')); }
+    function setCursor(rs, rev) {
+      if (!st.cursors || typeof st.cursors !== 'object') st.cursors = {};
+      st.cursors[rs] = rev;
+      var ks = keysOf(st.cursors);
+      if (ks.length > 16) ks.sort(function (a, b) { return st.cursors[a] - st.cursors[b]; }).slice(0, ks.length - 16).forEach(function (x) { delete st.cursors[x]; });
+    }
     function pull(opts) {
       opts = opts || {};
-      var q = {}, sig;
-      if (cfg.role === 'kid') sig = 'kid-1.1'; else { q.keys = dashboardKeys(); q.devices = true; sig = hashStr(q.keys.join(',')); }
-      var since = st.keysSig === sig ? cfg.lastRev || 0 : 0;
+      var q = {}, sig, rs = '', since;
+      if (cfg.role === 'kid') {
+        sig = 'kid-1.1';
+        // 1.3: the shared lastRev also moves on when another tab pulls, and that tab skips keys it does not know (an older
+        // tab never knows the newer apps' keys). Read from this tab's own cursor for its set of keys, so none is missed.
+        rs = regSig();
+        var cur = st.cursors && typeof st.cursors === 'object' ? st.cursors[rs] : undefined;
+        since = st.keysSig === sig && typeof cur === 'number' ? Math.min(cur, cfg.lastRev || 0) : 0;
+      } else {
+        // 1.3.2: an app tab on a grown-up device also pulls that app's progress keys into the mirror (his run, view-only)
+        q.keys = dashboardKeys().concat(viewKeys()); q.devices = true; sig = hashStr(q.keys.join(','));
+        rs = 'g' + sig;
+        var gcur = st.cursors && typeof st.cursors === 'object' ? st.cursors[rs] : undefined;
+        since = typeof gcur === 'number' ? Math.min(gcur, cfg.lastRev || 0) : st.keysSig === sig ? cfg.lastRev || 0 : 0;
+      }
       if (since) { q.sinceRev = since; if (cfg.role === 'kid') q.exceptDevice = cfg.deviceId; }
       return call('get', q, { timeoutMs: opts.timeoutMs }).then(function (res) {
         if (res.server) st.server = res.server;
-        if (since && typeof res.rev === 'number' && res.rev < since) { cfg.lastRev = 0; st.keysSig = ''; return pull(opts); }
+        if (since && typeof res.rev === 'number' && res.rev < since) { cfg.lastRev = 0; st.keysSig = ''; st.cursors = {}; return pull(opts); }
         return applyItems(res.items || [], 'pull', res.devices).then(function (changed) {
-          if (typeof res.rev === 'number') { cfg.lastRev = res.rev; saveConfig(); }
+          if (typeof res.rev === 'number') { cfg.lastRev = res.rev; saveConfig(); if (rs) setCursor(rs, res.rev); }
           st.keysSig = sig; st.lastPullAt = now();
           return changed;
         });
@@ -980,7 +1071,7 @@
         if (mir && (mirDirty || devices)) { if (devices) mir.devices = devices; mir.at = iso(); writeJSON(K.mirror, mir); if (devices && !mirDirty) changed.push('devices'); }
         if (changed.length) {
           dispatch(changed, source);
-          if (cfg.role === 'kid' && (changed.indexOf(K.walletAdjust) >= 0 || changed.indexOf(K.ticketApprovals) >= 0 || changed.indexOf(K.tokenReq) >= 0 || changed.indexOf(K.rewards) >= 0)) later(function () { applyParentRequests(); }, 0);
+          if (cfg.role === 'kid' && (changed.indexOf(K.walletAdjust) >= 0 || changed.indexOf(K.ticketApprovals) >= 0 || changed.indexOf(K.tokenReq) >= 0 || changed.indexOf(K.tokenReq2) >= 0 || changed.indexOf(K.walletAdjust2) >= 0 || changed.indexOf(K.rewards) >= 0)) later(function () { applyParentRequests(); }, 0);
         }
         return changed;
       });
@@ -999,11 +1090,29 @@
     function applyWalletSettings(FW) {
       var rw = readJSON(K.rewards);
       if (!rw || !rw.wallet || typeof rw.wallet !== 'object' || !FW || !FW.settings || !FW.setSettings) return false;
-      var cur = FW.settings(), patch = {}, n = 0;
-      ['mode', 'appsInSet', 'perApp', 'costs', 'minutesPerShard', 'dailyTimeCap', 'comebackDailyCap', 'noRepeats', 'onceDailyCap'].forEach(function (f) {
-        if (rw.wallet[f] === undefined) return;
-        if (JSON.stringify(rw.wallet[f]) !== JSON.stringify(cur[f])) { patch[f] = rw.wallet[f]; n++; }
+      var W = rw.wallet, cur = FW.settings(), patch = {}, n = 0, known = Array.isArray(FW.APPS) ? FW.APPS : APPS;
+      ['mode', 'costs', 'minutesPerShard', 'dailyTimeCap', 'comebackDailyCap', 'noRepeats', 'onceDailyCap'].forEach(function (f) {
+        if (W[f] === undefined) return;
+        if (JSON.stringify(W[f]) !== JSON.stringify(cur[f])) { patch[f] = W[f]; n++; }
       });
+      // 1.3: the Triforce set = appsInSet (the original four's part, the only part older tabs read) + appsInSetExtra (the
+      // newer apps). A Hub older than 1.3 writes no appsInSetExtra: then the newer apps stay as this wallet has them.
+      if (Array.isArray(W.appsInSet) || Array.isArray(W.appsInSetExtra)) {
+        var curSet = Array.isArray(cur.appsInSet) ? cur.appsInSet : [];
+        var legacyPart = Array.isArray(W.appsInSet) ? W.appsInSet : curSet.filter(function (a) { return LEGACY_APPS.indexOf(a) >= 0; });
+        var extraPart = Array.isArray(W.appsInSetExtra) ? W.appsInSetExtra : curSet.filter(function (a) { return LEGACY_APPS.indexOf(a) < 0; });
+        var all = legacyPart.concat(extraPart);
+        var want = known.filter(function (a) { return all.indexOf(a) >= 0; }), have = known.filter(function (a) { return curSet.indexOf(a) >= 0; });
+        if (want.length && want.join(',') !== have.join(',')) { patch.appsInSet = want; n++; }
+      }
+      // perApp (the original four) + perAppExtra (the newer apps); only real differences count (no settings churn)
+      if ((W.perApp && typeof W.perApp === 'object') || (W.perAppExtra && typeof W.perAppExtra === 'object')) {
+        var tgt = {}, k, diff = false;
+        for (k in W.perApp || {}) if (known.indexOf(k) >= 0) tgt[k] = W.perApp[k];
+        for (k in W.perAppExtra || {}) if (known.indexOf(k) >= 0) tgt[k] = W.perAppExtra[k];
+        for (k in tgt) if (Math.round(Number(tgt[k])) !== Number(cur.perApp && cur.perApp[k])) diff = true;
+        if (diff) { patch.perApp = tgt; n++; }
+      }
       if (!n) return false;
       FW.setSettings(patch);
       return true;
@@ -1030,11 +1139,26 @@
         var done = readJSON(K.requestsDone);
         if (!done || typeof done !== 'object' || !done.done) done = { v: 1, done: {} };
         var mark = function (id, kind, ok) { done.done[id] = { at: iso(), kind: kind, ok: ok }; done.updatedAt = iso(); writeJSON(K.requestsDone, done); };
-        var adj = readJSON(K.walletAdjust), apr = readJSON(K.ticketApprovals);
-        each(adj && adj.requests, function (r) {
-          if (!r || typeof r.id !== 'string' || done.done[r.id]) return;
+        var adj = readJSON(K.walletAdjust), adj2 = readJSON(K.walletAdjust2), apr = readJSON(K.ticketApprovals);
+        // 1.3: an older tab whose wallet does not know a newer app marks a shard adjustment for that app as failed
+        // (ok:false) and nothing retried it. Retry it once in a tab whose wallet knows the app, unless the ledger already
+        // holds an event for that request (the wallet merge keeps one event per request id anyway).
+        var retryable = function (r, prev) {
+          if (!prev || prev.ok !== false || prev.retried || typeof r.app !== 'string' || LEGACY_APPS.indexOf(r.app) >= 0 || !validApp(r.app)) return false;
+          if (!FW.APP_INFO || !FW.APP_INFO[r.app]) return false;
+          var wl = readJSON(K.wallet), ref = 'rq:' + r.id;
+          return !(wl && Array.isArray(wl.events) && wl.events.some(function (e) { return e && e.ref === ref; }));
+        };
+        var adjList = [].concat(adj && Array.isArray(adj.requests) ? adj.requests : [], adj2 && Array.isArray(adj2.requests) ? adj2.requests.map(function (x) { return x && typeof x === 'object' ? Object.assign({ v2: true }, x) : x; }) : []);
+        each(adjList, function (r) {
+          if (!r || typeof r.id !== 'string') return;
+          // 1.3.1: a v2 request names an app this wallet may not know yet: leave it for a tab whose wallet does
+          if (r.v2 && !done.done[r.id] && (typeof r.app !== 'string' || !FW.APP_INFO || !FW.APP_INFO[r.app])) return;
+          var retry = retryable(r, done.done[r.id]);
+          if (done.done[r.id] && !retry) return;
           var amount = Math.round(Number(r.amount) || 0), reason = String(r.reason || 'From a grown-up').slice(0, 80);
           mark(r.id, 'adjust', null); // first, so a crash can never apply it twice
+          if (retry) done.done[r.id].retried = VERSION;
           var ok = false;
           try {
             if (r.app === 'tokens') ok = typeof FW.adjustTokens === 'function' ? FW.adjustTokens(amount, reason, r.id) : false;
@@ -1045,12 +1169,23 @@
         });
         // 1.2: token requests (a key that only 1.2 tabs read, so an older tab can never mark one done without applying it);
         // each one is an operation with a fixed id in familyApps.tokens.v1, so it counts once on every laptop
-        var treq = readJSON(K.tokenReq);
-        each(treq && treq.requests, function (r) {
-          if (!r || typeof r.id !== 'string' || done.done[r.id]) return;
+        var treq = readJSON(K.tokenReq), treq2 = readJSON(K.tokenReq2);
+        var tokList = [].concat(treq && Array.isArray(treq.requests) ? treq.requests : [], treq2 && Array.isArray(treq2.requests) ? treq2.requests : []);
+        // 1.3.1: a token request an older tab could not apply (its wallet saw fewer minutes) is retried once; the token
+        // operation has a fixed id (rq:<id> / excuse:<day>), so it can never count twice
+        var tokRetry = function (r, prev) {
+          if (!prev || prev.ok !== false || prev.retried) return false;
+          var tk = readJSON(K.tokenOps), ops = (tk && tk.ops) || {};
+          return r.kind === 'excuse' ? !ops['excuse:' + r.day] : !ops['rq:' + String(r.id).slice(0, 60)];
+        };
+        each(tokList, function (r) {
+          if (!r || typeof r.id !== 'string') return;
+          var tRetry = tokRetry(r, done.done[r.id]);
+          if (done.done[r.id] && !tRetry) return;
           if (typeof FW.adjustTokens !== 'function') return; // a wallet older than 1.3: leave it for an updated tab
           var reason2 = String(r.reason || 'From a grown-up').slice(0, 80);
           mark(r.id, 'tokens:' + (r.kind === 'excuse' ? 'excuse' : 'adjust'), null);
+          if (tRetry) done.done[r.id].retried = VERSION;
           var ok2 = false;
           try {
             if (r.kind === 'excuse') ok2 = typeof FW.excuseDay === 'function' ? FW.excuseDay(String(r.day || ''), reason2, r.id) : false;
@@ -1075,12 +1210,24 @@
     // ---------- the loop ----------
     var started = false, loopTimer = null, cycling = null, lastFocus = 0, listening = false;
     function backoff(n) { return Math.min(300000, 2000 * Math.pow(2, Math.min(n, 8))) + Math.floor(Math.random() * 1000); }
+    var again = null, againOpts = null;
+    function runAgain() { var oo = againOpts || { force: true }; againOpts = null; again = null; return cycle(oo); }
     function cycle(o) {
       o = o || {};
       if (!loadConfig()) { stopLoop(); return Promise.resolve(status()); }
-      if (cycling) return cycling;
+      if (cycling) {
+        // 1.3.3: a forced cycle (syncNow, focus, online, claim) asked for while one runs: run one more right after it
+        if (o.force || o.focus || o.online || o.claim) {
+          againOpts = againOpts || {};
+          for (var f in o) if (o[f]) againOpts[f] = o[f];
+          if (!again) again = cycling.then(runAgain, runAgain);
+          return again;
+        }
+        return cycling;
+      }
       cycling = withLock('familyApps.sync', function () {
         loadState();
+        noteVersions(); // 1.3.2: this app tab's module versions (pushed in this same cycle when they change)
         snapshot();
         var held = guard();
         var t = now(), pend = keysOf(st.pending).length > 0;
@@ -1094,6 +1241,9 @@
         return first.then(function () { return held.length ? restoreHeld(held) : null; })
           .then(function () { return pushDue ? push({ claim: o.claim }) : 0; })
           .then(function () { return pullDue ? pull({ timeoutMs: o.first ? 3000 : 20000 }) : null; })
+          // 1.3.2: an older tab stores the grown-up's keys without applying them, so a kid tab applies the requests and
+          // the Triforce set after every pull (idempotent: done by id; settings only patch real differences)
+          .then(function () { if (pullDue && cfg && cfg.role === 'kid' && !o.noRequests) return applyParentRequests().catch(function () {}); return null; })
           .then(function () {
             st.failCount = 0; st.nextRetryAt = 0; st.lastOkAt = now(); if (!st.paused && st.lastError && st.lastError.indexOf('refused') < 0) st.lastError = '';
             if (writeHealth()) later(function () { cycle({ force: true }); }, 50);
@@ -1221,6 +1371,7 @@
         return applyItems(res.items || [], 'connect').then(function (ch) {
           report.settings = ch;
           cfg.lastRev = r0; saveConfig(); // the next pull also sees anything another laptop wrote meanwhile
+          st.cursors = {}; setCursor(regSig(), r0); // 1.3
           st.keysSig = 'kid-1.1'; st.lastPullAt = now(); st.lastOkAt = now(); writeHealth(); saveState();
         });
       }).then(function () { return applyParentRequests(); }).then(function () { return report; });
@@ -1305,19 +1456,24 @@
       if (!loadConfig() || cfg.role !== 'grownup') return null;
       var id = 'rq-' + now().toString(36) + '-' + randomId(6);
       if (kind === 'adjust') {
-        var a = readJSON(K.walletAdjust) || { v: 1, requests: [] };
+        // 1.3.1: shard adjustments for the newer apps go on a key older tabs never read (they would mark them failed)
+        var ak = LEGACY_APPS.indexOf(String(data.app)) >= 0 || data.app === 'rupees' || data.app === 'tokens' ? K.walletAdjust : K.walletAdjust2;
+        if (data.app === 'tokens') return request('tokens', data);
+        var a = readJSON(ak) || { v: 1, requests: [] };
         if (!Array.isArray(a.requests)) a.requests = [];
         a.requests.push({ id: id, app: String(data.app), amount: Math.round(Number(data.amount) || 0), reason: String(data.reason || 'From a grown-up').slice(0, 80), at: iso() });
         a.requests = a.requests.slice(-100); a.updatedAt = iso();
-        return setSetting(K.walletAdjust, a) ? id : null;
+        return setSetting(ak, a) ? id : null;
       }
       if (kind === 'tokens' || kind === 'excuse') { // 1.2: give/take tokens, or excuse a day (no missed-day penalty)
-        var tr = readJSON(K.tokenReq) || { v: 1, requests: [] };
+        // 1.3.1: on tokenRequests.v2 (an older tab counts fewer minutes, so it could cut a deduction short or drop it)
+        var tr = readJSON(K.tokenReq2) || { v: 1, requests: [] };
         if (!Array.isArray(tr.requests)) tr.requests = [];
+        var tr1 = readJSON(K.tokenReq);
         var item = { id: id, kind: kind === 'excuse' ? 'excuse' : 'adjust', reason: String(data.reason || (kind === 'excuse' ? 'Excused by a grown-up' : 'From a grown-up')).slice(0, 80), at: iso() };
         if (kind === 'excuse') {
           if (!/^\d{4}-\d{2}-\d{2}$/.test(String(data.day || ''))) return null;
-          if (tr.requests.some(function (x) { return x.kind === 'excuse' && x.day === data.day; })) return 'dup';
+          if (tr.requests.concat(tr1 && Array.isArray(tr1.requests) ? tr1.requests : []).some(function (x) { return x && x.kind === 'excuse' && x.day === data.day; })) return 'dup';
           item.day = String(data.day);
         } else {
           item.amount = Math.round(Number(data.amount) || 0);
@@ -1325,7 +1481,7 @@
         }
         tr.requests.push(item);
         tr.requests = tr.requests.slice(-200); tr.updatedAt = iso();
-        return setSetting(K.tokenReq, tr) ? id : null;
+        return setSetting(K.tokenReq2, tr) ? id : null;
       }
       if (kind === 'approve') {
         var b = readJSON(K.ticketApprovals) || { v: 1, approvals: [] };
@@ -1361,8 +1517,58 @@
       }
       return out;
     }
+    /** 1.3.2: is the grown-up player on (or his run shown view-only)? Then nothing may count for him. */
+    function grownupPlaying() { var FW = walletApi(); try { return !!(FW && FW.player && typeof FW.player.mode === 'function' && FW.player.mode() !== 'kid'); } catch (e) { return false; } }
+    /** 1.3.2: this app tab's module versions, per laptop (familyApps.appVersions.v1; written only when they change). */
+    function noteVersions() {
+      if (!cfg || cfg.role !== 'kid') return false;
+      var app = currentApp();
+      if (!app || app === 'hub' || !validApp(app)) return false;
+      var FW = walletApi(), fw = FW && FW.MODULE_VERSION ? String(FW.MODULE_VERSION).slice(0, 12) : '';
+      var cur = readJSON(K.appVersions);
+      if (!cur || typeof cur !== 'object' || !cur.devices || typeof cur.devices !== 'object') cur = { v: 1, devices: {} };
+      var d = cur.devices[cfg.deviceId] || (cur.devices[cfg.deviceId] = {});
+      var e = d[app];
+      if (e && e.fw === fw && e.fs === VERSION) return false;
+      d[app] = { fw: fw, fs: VERSION, at: iso() };
+      return writeJSON(K.appVersions, cur);
+    }
+    function verAtLeast(v, min) {
+      var a = String(v || '').split('.').map(Number), b = String(min).split('.').map(Number);
+      for (var i = 0; i < 3; i++) { var x = a[i] || 0, y = b[i] || 0; if (!isFinite(x)) return false; if (x !== y) return x > y; }
+      return true;
+    }
+    /**
+     * 1.3.2, for the Hub: may the parent add the new apps to the Triforce set? Ready when every kid laptop seen in the
+     * last `days` (14) reports wallet >= 1.4 for every original app it used in that time (an app on an older wallet
+     * counts a full set from the original four only). -> { ready, missing:[{ device, name, app, fw }] }
+     */
+    function newAppsReady(opts) {
+      opts = opts || {};
+      var days = opts.days || 14, cutoff = now() - days * 864e5, cutDay = localDay(cutoff);
+      var grown = !!(loadConfig() && cfg.role === 'grownup');
+      var get = function (k) { if (grown) { var it = loadMirror().items[k]; return it && it.value != null ? parse(it.value) : null; } return readJSON(k); };
+      var av = get(K.appVersions) || {}, tl = get(K.time) || {}, devs = grown ? loadMirror().devices || [] : [];
+      var names = {}, kids = {};
+      each(devs, function (d) { if (d && d.role === 'kid') { names[d.id] = d.name || ''; if (tms(d.lastSeen) >= cutoff) kids[d.id] = 1; } });
+      for (var id0 in (tl.devices || {})) { var dd = tl.devices[id0] && tl.devices[id0].days; for (var day0 in dd || {}) if (day0 >= cutDay) kids[id0] = 1; }
+      var missing = [];
+      for (var id in kids) {
+        var used = {}, ds = (tl.devices && tl.devices[id] && tl.devices[id].days) || {};
+        for (var day in ds) if (day >= cutDay) for (var ap in ds[day]) if (LEGACY_APPS.indexOf(ap) >= 0 && Number(ds[day][ap]) > 0) used[ap] = 1;
+        var mine = (av.devices && av.devices[id]) || {};
+        for (var a in used) { var e = mine[a]; if (!e || !verAtLeast(e.fw, '1.4.0')) missing.push({ device: id, name: names[id] || '', app: a, fw: e ? e.fw : null }); }
+      }
+      return { ready: missing.length === 0, missing: missing };
+    }
+    /** 1.3.2: his copy of a key, for view-only screens: the mirror on a grown-up device, else this device's value. */
+    function kidValue(k) {
+      if (loadConfig() && cfg.role === 'grownup') { var it = loadMirror().items[k]; return it && it.value != null ? String(it.value) : null; }
+      return getRaw(k);
+    }
     /** Kid device only: a small weekly summary for the grown-up's dashboard. Writes nothing when not connected. */
     function writeSummary(app, obj) {
+      if (grownupPlaying()) return false; // 1.3.2: the grown-up player never writes his summary
       if (!loadConfig() || cfg.role !== 'kid' || !/^[a-z][a-z0-9-]{1,20}$/.test(String(app)) || !obj || typeof obj !== 'object') return false;
       var key = summaryKey(app);
       if (!REG[key]) rule(key, 'kid', 'family:summary');
@@ -1436,6 +1642,7 @@
 
     var FS = {
       VERSION: VERSION, KEYS: K, APPS: APPS.slice(), summaryKey: summaryKey,
+      newAppsReady: newAppsReady, kidValue: kidValue, isGpKey: isGpKey, // 1.3.2
       configure: function (o) {
         o = o || {};
         ['storage', 'transport', 'now', 'locks', 'wallet', 'win', 'crypto', 'channel', 'online', 'visible'].forEach(function (k) { if (k in o) env[k === 'win' ? 'win' : k] = o[k]; });
